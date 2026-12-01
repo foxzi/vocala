@@ -27,6 +27,8 @@ const (
 	prepareTimeout = 30 * time.Minute
 	// prepareRetry — the service may come up after Vocala.
 	prepareRetry = 30 * time.Second
+	// prepareWarnEvery: one warning per this many failed attempts (10 min).
+	prepareWarnEvery = 20
 )
 
 // ErrUnavailable wraps failures to reach the service at all, as opposed to
@@ -157,14 +159,20 @@ func modelMissing(body io.Reader) bool {
 // the first recording does not wait for either. It retries until the
 // service answers or ctx ends.
 func (c *Client) Prepare(ctx context.Context) {
-	for {
+	for attempt := 0; ; attempt++ {
 		err := c.prepare(ctx)
 		if err == nil {
 			logger.Info("speech: model %s is ready", c.model)
 			close(c.ready)
 			return
 		}
-		logger.Warn("speech: model %s not prepared yet: %v", c.model, err)
+		// A service that is not started at all (compose without the stt
+		// profile) would otherwise fill the log every prepareRetry.
+		if attempt%prepareWarnEvery == 0 {
+			logger.Warn("speech: model %s not prepared yet, transcripts wait: %v", c.model, err)
+		} else {
+			logger.Debug("speech: model %s not prepared yet: %v", c.model, err)
+		}
 		select {
 		case <-ctx.Done():
 			return

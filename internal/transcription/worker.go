@@ -16,7 +16,12 @@ import (
 	"github.com/foxzi/vocala/internal/logger"
 	"github.com/foxzi/vocala/internal/recording"
 	"github.com/foxzi/vocala/internal/speech"
+	"github.com/foxzi/vocala/internal/storage"
 )
+
+// errStorage marks a segment that storage could not hand over (outage,
+// timeout): like an unreachable speech service, not the recording's fault.
+var errStorage = errors.New("storage unavailable")
 
 const (
 	// maxAttempts before a recording's transcript is marked failed; a member
@@ -48,13 +53,18 @@ type Worker struct {
 	tmpDir  string
 	onReady func(r recording.Recording)
 	wake    chan struct{}
+	// done keeps the phrases of segments already recognized, by recording
+	// and segment, so a retry redoes only what failed: each segment takes
+	// the CPU for a fraction of its length. Used by Run only.
+	done map[int64]map[int64][]speech.Phrase
 }
 
 func NewWorker(rec *recording.Manager, stt Transcriber, tmpDir string) (*Worker, error) {
 	if err := os.MkdirAll(tmpDir, 0o750); err != nil {
 		return nil, fmt.Errorf("transcription: create %s: %w", tmpDir, err)
 	}
-	return &Worker{rec: rec, stt: stt, tmpDir: tmpDir, wake: make(chan struct{}, 1)}, nil
+	return &Worker{rec: rec, stt: stt, tmpDir: tmpDir, wake: make(chan struct{}, 1),
+		done: make(map[int64]map[int64][]speech.Phrase)}, nil
 }
 
 // OnReady registers the callback told about every finished transcript.
@@ -111,9 +121,10 @@ func (w *Worker) attempt(ctx context.Context, id int64, attempts int) time.Durat
 	err := w.process(ctx, id)
 	switch {
 	case err == nil:
+		delete(w.done, id)
 		logger.Info("transcription: recording %d done in %s", id, time.Since(start).Round(time.Second))
 		return 0
-	case ctx.Err() != nil || errors.Is(err, speech.ErrUnavailable):
+	case ctx.Err() != nil || errors.Is(err, speech.ErrUnavailable) || errors.Is(err, errStorage):
 		// Not the recording's fault: try again later, without counting.
 		logger.Warn("transcription: recording %d postponed: %v", id, err)
 		if err := w.rec.PostponeTranscript(id); err != nil {
@@ -126,6 +137,7 @@ func (w *Worker) attempt(ctx context.Context, id int64, attempts int) time.Durat
 			logger.Error("transcription: retry %d: %v", id, dbErr)
 		}
 		if failed {
+			delete(w.done, id)
 			logger.Error("transcription: recording %d failed after %d attempts: %v", id, maxAttempts, err)
 			return 0
 		}
@@ -137,10 +149,16 @@ func (w *Worker) attempt(ctx context.Context, id int64, attempts int) time.Durat
 func (w *Worker) process(ctx context.Context, id int64) error {
 	r, err := w.rec.Get(id)
 	if errors.Is(err, recording.ErrNotFound) {
+		delete(w.done, id)
 		return nil // deleted meanwhile
 	}
 	if err != nil {
 		return err
+	}
+	done := w.done[id]
+	if done == nil {
+		done = make(map[int64][]speech.Phrase)
+		w.done[id] = done
 	}
 	var lines []Line
 	for _, seg := range r.Segments {
@@ -149,9 +167,12 @@ func (w *Worker) process(ctx context.Context, id int64) error {
 			// whole recording for the timeout.
 			seg.DurationMs = r.EndedAt - r.StartedAt
 		}
-		phrases, err := w.transcribeSegment(ctx, seg)
-		if err != nil {
-			return fmt.Errorf("segment %d: %w", seg.ID, err)
+		phrases, ok := done[seg.ID]
+		if !ok {
+			if phrases, err = w.transcribeSegment(ctx, seg); err != nil {
+				return fmt.Errorf("segment %d: %w", seg.ID, err)
+			}
+			done[seg.ID] = phrases
 		}
 		offset := seg.StartedAt - r.StartedAt
 		for _, p := range phrases {
@@ -180,6 +201,9 @@ func (w *Worker) process(ctx context.Context, id int64) error {
 
 func (w *Worker) transcribeSegment(ctx context.Context, seg recording.Segment) ([]speech.Phrase, error) {
 	rc, err := w.rec.OpenSegmentFile(ctx, seg)
+	if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		return nil, fmt.Errorf("%w: %v", errStorage, err)
+	}
 	if err != nil {
 		return nil, err
 	}

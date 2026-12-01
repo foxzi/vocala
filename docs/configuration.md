@@ -175,7 +175,7 @@ SQLite database is created automatically on first run. WAL mode is enabled for c
 
 Recordings and transcripts go to `storage.backend`: a local directory (default) or any S3-compatible storage — AWS S3, Yandex Object Storage, Selectel, MinIO, SeaweedFS, Garage. The bucket must exist; Vocala checks it at startup. A missing bucket or wrong keys turn recording off with an error in the log, while calls keep working; a storage that does not answer yet (still starting) only gives a warning, and uploads are retried. Files being recorded are written to the local disk first (`recording.tmp_dir`) and uploaded when a participant's track ends. If the storage is down at that moment, the upload is retried for a few minutes; after that the recording is marked failed, the file stays on disk and is uploaded again every 10 minutes until it succeeds. Playback reads the object with range requests, so seeking works. The default prefix is `vocala/`; an endpoint given as a URL (`https://…`) is accepted.
 
-Switching the backend does not move existing recordings: they stay in the old place and are not shown as playable until retention removes their rows. Copy them to the new storage under the same keys (`recordings/<id>/...`) if you need them.
+Switching the backend does not move existing recordings: they stay in the old place, still listed, but their audio and transcripts answer 404 until retention removes their rows. Copy them to the new storage under the same keys (`recordings/<id>/...`) if you need them.
 
 ### Transcripts
 

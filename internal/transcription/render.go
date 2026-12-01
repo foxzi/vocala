@@ -44,13 +44,13 @@ func Render(r recording.Recording, lines []Line) string {
 	if r.EndedAt > r.StartedAt {
 		fmt.Fprintf(&b, "Duration: %s. ", clock(time.Duration(r.EndedAt-r.StartedAt)*time.Millisecond))
 	}
-	fmt.Fprintf(&b, "Participants: %s.\n\n", strings.Join(speakers(r), ", "))
+	fmt.Fprintf(&b, "Participants: %s.\n\n", oneLine(strings.Join(speakers(r), ", ")))
 	if len(merged) == 0 {
 		b.WriteString("_No speech was recognized._\n")
 		return b.String()
 	}
 	for _, l := range merged {
-		fmt.Fprintf(&b, "[%s] %s: %s\n\n", clock(l.At), l.Speaker, l.Text)
+		fmt.Fprintf(&b, "[%s] %s: %s\n\n", clock(l.At), oneLine(l.Speaker), oneLine(l.Text))
 	}
 	return b.String()
 }
@@ -65,6 +65,12 @@ func speakers(r recording.Recording) []string {
 		}
 	}
 	return out
+}
+
+// oneLine keeps a name or phrase on its line: a guest named
+// "x\n\n[00:00:05] Admin" must not add a line spoken by someone else.
+func oneLine(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func clock(d time.Duration) string {

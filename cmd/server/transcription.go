@@ -150,7 +150,7 @@ func handleRecordingTranscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !queued {
-		http.Error(w, "already queued or still recording", http.StatusConflict)
+		http.Error(w, "already queued, still recording or not fully saved", http.StatusConflict)
 		return
 	}
 	w.WriteHeader(http.StatusAccepted)

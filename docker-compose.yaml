@@ -18,6 +18,17 @@ services:
       # Empty unless set in .env, so transcription.model in config.yaml
       # still applies. The language is set in config.yaml (default ru).
       VOCALA_STT_MODEL: ${VOCALA_STT_MODEL:-}
+      # Recordings and transcripts storage; empty values leave config.yaml
+      # in charge. Keep the S3 keys here (.env), not in config.yaml.
+      VOCALA_STORAGE_BACKEND: ${VOCALA_STORAGE_BACKEND:-}
+      VOCALA_STORAGE_DIR: ${VOCALA_STORAGE_DIR:-}
+      VOCALA_S3_ENDPOINT: ${VOCALA_S3_ENDPOINT:-}
+      VOCALA_S3_REGION: ${VOCALA_S3_REGION:-}
+      VOCALA_S3_BUCKET: ${VOCALA_S3_BUCKET:-}
+      VOCALA_S3_PREFIX: ${VOCALA_S3_PREFIX:-}
+      VOCALA_S3_ACCESS_KEY: ${VOCALA_S3_ACCESS_KEY:-}
+      VOCALA_S3_SECRET_KEY: ${VOCALA_S3_SECRET_KEY:-}
+      VOCALA_S3_INSECURE: ${VOCALA_S3_INSECURE:-}
     volumes:
       - vocala-data:/app/data
       - ./config.yaml:/app/config.yaml:ro

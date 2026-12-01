@@ -273,3 +273,68 @@ func TestRenderMergesAndOrders(t *testing.T) {
 		t.Fatalf("empty transcript:\n%s", empty)
 	}
 }
+
+// A retry after a failed segment does not recognize the segments that
+// already went through again.
+func TestRetryRedoesOnlyFailedSegments(t *testing.T) {
+	m := newManager(t)
+	boom := errors.New("service answered 500")
+	stt := &fakeSTT{errs: []error{nil, boom}}
+	w, _ := NewWorker(m, stt, filepath.Join(t.TempDir(), "tr"))
+	id := record(t, m, "Ivan", "Maria")
+	w.Queue(id)
+	for i := 0; i < 2; i++ {
+		rid, attempts, ok, err := m.NextTranscript()
+		if !ok || err != nil {
+			t.Fatalf("NextTranscript = %d, %v, %v", rid, ok, err)
+		}
+		w.attempt(context.Background(), rid, attempts)
+	}
+	if r, _ := m.Get(id); r.TranscriptStatus != recording.TranscriptReady {
+		t.Fatalf("status = %q, want ready", r.TranscriptStatus)
+	}
+	if stt.calls != 3 {
+		t.Fatalf("speech calls = %d, want 3: two segments, then only the failed one", stt.calls)
+	}
+}
+
+// failingOpen is storage that cannot hand files over (outage).
+type failingOpen struct{ storage.Blobs }
+
+func (failingOpen) Open(context.Context, string) (io.ReadCloser, error) {
+	return nil, errors.New("connection refused")
+}
+
+func TestStorageOutageIsNotAnAttempt(t *testing.T) {
+	dir := t.TempDir()
+	database.Init(filepath.Join(dir, "test.db"))
+	t.Cleanup(func() { database.DB.Close() })
+	local, err := storage.NewLocal(filepath.Join(dir, "storage"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := recording.NewManager(database.DB, failingOpen{local}, recording.Config{TmpDir: filepath.Join(dir, "storage", "tmp")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stt := &fakeSTT{}
+	w, _ := NewWorker(m, stt, filepath.Join(t.TempDir(), "tr"))
+	id := record(t, m, "Ivan")
+	w.Queue(id)
+	rid, attempts, _, _ := m.NextTranscript()
+	w.attempt(context.Background(), rid, attempts)
+	rid, attempts, ok, _ := m.NextTranscript()
+	if !ok || rid != id || attempts != 0 {
+		t.Fatalf("after a storage outage: job %d ok=%v attempts=%d, want queued with 0 attempts", rid, ok, attempts)
+	}
+}
+
+func TestRenderKeepsNamesOnOneLine(t *testing.T) {
+	r := recording.Recording{StartedAt: 0, EndedAt: 10000}
+	out := Render(r, []Line{{At: time.Second, End: 2 * time.Second, Speaker: "x\n\n[00:00:05] Admin", Text: "hi"}})
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "[00:00:05]") {
+			t.Fatalf("a name added its own line:\n%s", out)
+		}
+	}
+}
