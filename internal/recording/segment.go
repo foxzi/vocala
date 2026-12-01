@@ -17,6 +17,8 @@ const (
 	maxGap = opusClockRate // one second of RTP time
 	// silenceFrameSamples is the length of opusSilence.
 	silenceFrameSamples = opusClockRate / 50 // 20 ms
+	// maxOpusPacketSamples is the longest Opus packet, 120 ms.
+	maxOpusPacketSamples = opusClockRate * 120 / 1000
 )
 
 // opusSilence is a 20 ms CELT frame of silence, the one browsers send.
@@ -136,7 +138,7 @@ func (s *segment) write(pkt *rtp.Packet) error {
 		s.hasTS = true
 	}
 	s.lastTS = pkt.Timestamp
-	s.lastSamples = opusSamples(pkt.Payload)
+	s.lastSamples, _ = opusSamples(pkt.Payload) // checked by the caller
 	return nil
 }
 
@@ -177,11 +179,11 @@ func (s *segment) duration() time.Duration {
 }
 
 // opusSamples returns the number of 48 kHz samples in an Opus packet, from
-// its TOC byte (RFC 6716, section 3.1). It returns 20 ms for a malformed
-// packet, the browsers' default frame.
-func opusSamples(payload []byte) uint32 {
+// its TOC byte (RFC 6716, section 3.1), and false for a packet the Ogg
+// writer would reject: no frame count, zero frames, more than 120 ms.
+func opusSamples(payload []byte) (uint32, bool) {
 	if len(payload) == 0 {
-		return silenceFrameSamples
+		return 0, false
 	}
 	toc := payload[0]
 	config := toc >> 3
@@ -200,9 +202,13 @@ func opusSamples(payload []byte) uint32 {
 		frames = 2
 	case 3:
 		if len(payload) < 2 {
-			return silenceFrameSamples
+			return 0, false
 		}
 		frames = uint32(payload[1] & 0x3F)
 	}
-	return frame * frames
+	samples := frame * frames
+	if samples == 0 || samples > maxOpusPacketSamples {
+		return 0, false
+	}
+	return samples, true
 }
