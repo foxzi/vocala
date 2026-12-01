@@ -29,7 +29,11 @@ var stopTranscription = func() {}
 // the speech service. Call it before RecoverInterrupted, so recovered
 // recordings are queued too.
 func setupTranscription(m *recording.Manager, tmpDir string) {
-	stt := speech.New(cfg.Transcription.URL, cfg.Transcription.Model, cfg.Transcription.Language)
+	stt, via, err := speechService(filepath.Join(tmpDir, "transcripts", "platform-jobs.json"))
+	if err != nil {
+		logger.Error("transcription: disabled, %v", err)
+		return
+	}
 	if stt == nil {
 		logger.Info("transcription: disabled (no transcription.url)")
 		return
@@ -60,7 +64,38 @@ func setupTranscription(m *recording.Manager, tmpDir string) {
 	go stt.Prepare(ctx)
 	go w.Run(ctx)
 	transcriber = w
-	logger.Info("transcription: enabled, model %s via %s", cfg.Transcription.Model, cfg.Transcription.URL)
+	logger.Info("transcription: enabled, %s", via)
+}
+
+// speechClient is a speech service the worker can use.
+type speechClient interface {
+	transcription.Transcriber
+	Prepare(ctx context.Context)
+}
+
+// speechService picks the configured speech service; nil without a URL.
+// stateFile keeps the platform's running jobs across restarts.
+func speechService(stateFile string) (speechClient, string, error) {
+	t := cfg.Transcription
+	switch t.Backend {
+	case "", "speaches":
+		if c := speech.New(t.URL, t.Model, t.Language); c != nil {
+			return c, fmt.Sprintf("model %s via %s", t.Model, t.URL), nil
+		}
+	case "platform":
+		if t.URL != "" && t.Key == "" {
+			return nil, "", errors.New("transcription.backend platform needs transcription.key (VOCALA_STT_KEY)")
+		}
+		if !speech.ValidPlatformLanguage(t.Language) {
+			return nil, "", fmt.Errorf("transcription.language %q: the platform takes a 2-3 letter code such as ru, or empty", t.Language)
+		}
+		if c := speech.NewPlatform(t.URL, t.Key, t.Language, stateFile); c != nil {
+			return c, "platform at " + t.URL, nil
+		}
+	default:
+		return nil, "", fmt.Errorf("unknown transcription.backend %q (speaches or platform)", t.Backend)
+	}
+	return nil, "", nil
 }
 
 // recordingForMember returns the recording if the user may see it

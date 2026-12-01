@@ -50,6 +50,11 @@ type Transcriber interface {
 	Ready() <-chan struct{}
 }
 
+// timeouter is a Transcriber that sets its own time limit per segment.
+type timeouter interface {
+	Timeout(segment time.Duration) time.Duration
+}
+
 // Worker transcribes queued recordings one at a time: recognition takes
 // the server's CPU, and one job at a time keeps calls unaffected.
 type Worker struct {
@@ -61,17 +66,30 @@ type Worker struct {
 	// done keeps the phrases of segments already recognized, by recording
 	// and segment, so a retry redoes only what failed: each segment takes
 	// the CPU for a fraction of its length. Used by Run only.
-	done map[int64]map[int64][]speech.Phrase
+	done map[int64]map[int64]segmentResult
 	// storageErrs counts storage errors in a row per recording. Run only.
 	storageErrs map[int64]int
+	// postponed counts postponements in a row per recording, to keep a
+	// long outage from writing a warning every unavailableBackoff.
+	postponed map[int64]int
 }
+
+// segmentResult is a segment's phrases, or skipped when the service will
+// never transcribe it.
+type segmentResult struct {
+	phrases []speech.Phrase
+	skipped string // why; empty when transcribed
+}
+
+// postponeWarnEvery: one warning per this many postponements (10 min).
+const postponeWarnEvery = 20
 
 func NewWorker(rec *recording.Manager, stt Transcriber, tmpDir string) (*Worker, error) {
 	if err := os.MkdirAll(tmpDir, 0o750); err != nil {
 		return nil, fmt.Errorf("transcription: create %s: %w", tmpDir, err)
 	}
 	return &Worker{rec: rec, stt: stt, tmpDir: tmpDir, wake: make(chan struct{}, 1),
-		done: make(map[int64]map[int64][]speech.Phrase), storageErrs: make(map[int64]int)}, nil
+		done: make(map[int64]map[int64]segmentResult), storageErrs: make(map[int64]int), postponed: make(map[int64]int)}, nil
 }
 
 // OnReady registers the callback told about every finished transcript.
@@ -131,6 +149,8 @@ func (w *Worker) attempt(ctx context.Context, id int64, attempts int) time.Durat
 	} else {
 		delete(w.storageErrs, id)
 	}
+	postponed := w.postponed[id]
+	delete(w.postponed, id)
 	switch {
 	case err == nil:
 		delete(w.done, id)
@@ -139,7 +159,12 @@ func (w *Worker) attempt(ctx context.Context, id int64, attempts int) time.Durat
 	case ctx.Err() != nil || errors.Is(err, speech.ErrUnavailable) ||
 		errors.Is(err, errStorage) && w.storageErrs[id]%storagePostpones != 0:
 		// Not the recording's fault: try again later, without counting.
-		logger.Warn("transcription: recording %d postponed: %v", id, err)
+		w.postponed[id] = postponed + 1
+		if postponed%postponeWarnEvery == 0 {
+			logger.Warn("transcription: recording %d postponed: %v", id, err)
+		} else {
+			logger.Debug("transcription: recording %d postponed again: %v", id, err)
+		}
 		if err := w.rec.PostponeTranscript(id); err != nil {
 			logger.Error("transcription: postpone %d: %v", id, err)
 		}
@@ -171,25 +196,38 @@ func (w *Worker) process(ctx context.Context, id int64) error {
 	}
 	done := w.done[id]
 	if done == nil {
-		done = make(map[int64][]speech.Phrase)
+		done = make(map[int64]segmentResult)
 		w.done[id] = done
 	}
 	var lines []Line
+	var skipped []Skipped
 	for _, seg := range r.Segments {
 		if seg.DurationMs == 0 {
 			// Recovered after a crash without a known length: assume the
 			// whole recording for the timeout.
 			seg.DurationMs = r.EndedAt - r.StartedAt
 		}
-		phrases, ok := done[seg.ID]
+		res, ok := done[seg.ID]
 		if !ok {
-			if phrases, err = w.transcribeSegment(ctx, seg); err != nil {
+			phrases, err := w.transcribeSegment(ctx, seg)
+			switch {
+			case errors.Is(err, speech.ErrUnsupported):
+				// One track the service cannot take must not cost the
+				// transcript of everyone else.
+				logger.Warn("transcription: recording %d: segment %d skipped: %v", id, seg.ID, err)
+				res = segmentResult{skipped: "could not be transcribed"}
+			case err != nil:
 				return fmt.Errorf("segment %d: %w", seg.ID, err)
+			default:
+				res = segmentResult{phrases: phrases}
 			}
-			done[seg.ID] = phrases
+			done[seg.ID] = res
 		}
 		offset := seg.StartedAt - r.StartedAt
-		for _, p := range phrases {
+		if res.skipped != "" {
+			skipped = append(skipped, Skipped{At: time.Duration(offset) * time.Millisecond, Speaker: seg.Name, Reason: res.skipped})
+		}
+		for _, p := range res.phrases {
 			lines = append(lines, Line{
 				At:      time.Duration(offset)*time.Millisecond + seconds(p.Start),
 				End:     time.Duration(offset)*time.Millisecond + seconds(p.End),
@@ -200,7 +238,7 @@ func (w *Worker) process(ctx context.Context, id int64) error {
 	}
 
 	path := filepath.Join(w.tmpDir, fmt.Sprintf("%d.md", id))
-	if err := os.WriteFile(path, []byte(Render(r, lines)), 0o640); err != nil {
+	if err := os.WriteFile(path, []byte(Render(r, lines, skipped)), 0o640); err != nil {
 		return err
 	}
 	if err := w.rec.StoreTranscript(ctx, id, path); err != nil {
@@ -222,13 +260,19 @@ func (w *Worker) transcribeSegment(ctx context.Context, seg recording.Segment) (
 		return nil, err
 	}
 	defer rc.Close()
+	duration := time.Duration(seg.DurationMs) * time.Millisecond
 	// Generous: medium on four CPU threads runs from 0.4x real time on a
 	// modern CPU to about 1x on an old one, and the service may still be
 	// busy with something else.
-	timeout := 5*time.Minute + 2*time.Duration(seg.DurationMs)*time.Millisecond
+	timeout := 5*time.Minute + 2*duration
+	if t, ok := w.stt.(timeouter); ok {
+		timeout = t.Timeout(duration) // a service with a queue of its own
+	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	return w.stt.Transcribe(ctx, rc, "segment."+seg.Format)
+	// The name identifies the segment across retries (a service with jobs
+	// resumes the same one); its extension picks the decoder.
+	return w.stt.Transcribe(ctx, rc, fmt.Sprintf("segment-%d.%s", seg.ID, seg.Format))
 }
 
 func seconds(s float64) time.Duration {

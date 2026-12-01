@@ -18,6 +18,10 @@ services:
       # Empty unless set in .env, so transcription.model in config.yaml
       # still applies. The language is set in config.yaml (default ru).
       VOCALA_STT_MODEL: ${VOCALA_STT_MODEL:-}
+      # Transcription through the platform instead of the whisper service:
+      # VOCALA_STT_BACKEND=platform, VOCALA_STT_URL=<its API domain>.
+      VOCALA_STT_BACKEND: ${VOCALA_STT_BACKEND:-}
+      VOCALA_STT_KEY: ${VOCALA_STT_KEY:-}
       # Recordings and transcripts storage; empty values leave config.yaml
       # in charge. Keep the S3 keys here (.env), not in config.yaml.
       VOCALA_STORAGE_BACKEND: ${VOCALA_STORAGE_BACKEND:-}
