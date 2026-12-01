@@ -29,7 +29,7 @@ var stopTranscription = func() {}
 // the speech service. Call it before RecoverInterrupted, so recovered
 // recordings are queued too.
 func setupTranscription(m *recording.Manager, tmpDir string) {
-	stt, via, err := speechService()
+	stt, via, err := speechService(filepath.Join(tmpDir, "transcripts", "platform-jobs.json"))
 	if err != nil {
 		logger.Error("transcription: disabled, %v", err)
 		return
@@ -74,7 +74,8 @@ type speechClient interface {
 }
 
 // speechService picks the configured speech service; nil without a URL.
-func speechService() (speechClient, string, error) {
+// stateFile keeps the platform's running jobs across restarts.
+func speechService(stateFile string) (speechClient, string, error) {
 	t := cfg.Transcription
 	switch t.Backend {
 	case "", "speaches":
@@ -85,7 +86,10 @@ func speechService() (speechClient, string, error) {
 		if t.URL != "" && t.Key == "" {
 			return nil, "", errors.New("transcription.backend platform needs transcription.key (VOCALA_STT_KEY)")
 		}
-		if c := speech.NewPlatform(t.URL, t.Key, t.Language); c != nil {
+		if !speech.ValidPlatformLanguage(t.Language) {
+			return nil, "", fmt.Errorf("transcription.language %q: the platform takes a 2-3 letter code such as ru, or empty", t.Language)
+		}
+		if c := speech.NewPlatform(t.URL, t.Key, t.Language, stateFile); c != nil {
 			return c, "platform at " + t.URL, nil
 		}
 	default:

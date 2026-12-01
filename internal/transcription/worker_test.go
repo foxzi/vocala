@@ -134,9 +134,10 @@ func TestTranscribesRecordingOnStop(t *testing.T) {
 	if len(r.Segments) != 2 || stt.calls != 2 {
 		t.Fatalf("segments = %d, service calls = %d", len(r.Segments), stt.calls)
 	}
-	for _, f := range stt.formats {
-		if f != "segment.ogg" {
-			t.Errorf("filename = %q, want segment.ogg", f)
+	// One name per segment: a service with jobs resumes by it.
+	for i, f := range stt.formats {
+		if want := fmt.Sprintf("segment-%d.ogg", r.Segments[i].ID); f != want {
+			t.Errorf("filename = %q, want %s", f, want)
 		}
 	}
 	rc, err := m.OpenTranscript(context.Background(), id)
@@ -260,7 +261,7 @@ func TestRenderMergesAndOrders(t *testing.T) {
 		{At: 4 * time.Second, End: 6 * time.Second, Speaker: "Ivan", Text: "Кто первый?"},
 		{At: 61 * time.Second, End: 63 * time.Second, Speaker: "Ivan", Text: "Всё."},
 	}
-	got := Render(r, lines)
+	got := Render(r, lines, nil)
 	want := "# Transcript, " + time.UnixMilli(r.StartedAt).Format("2006-01-02 15:04 MST") + "\n\n" +
 		"Duration: 00:01:05. Participants: Ivan, Maria.\n\n" +
 		"[00:00:01] Ivan: Начнём. Кто первый?\n\n" +
@@ -269,7 +270,7 @@ func TestRenderMergesAndOrders(t *testing.T) {
 	if got != want {
 		t.Fatalf("Render:\n%s\nwant:\n%s", got, want)
 	}
-	if empty := Render(r, nil); !strings.Contains(empty, "No speech was recognized") {
+	if empty := Render(r, nil, nil); !strings.Contains(empty, "No speech was recognized") {
 		t.Fatalf("empty transcript:\n%s", empty)
 	}
 }
@@ -331,7 +332,7 @@ func TestStorageOutageIsNotAnAttempt(t *testing.T) {
 
 func TestRenderKeepsNamesOnOneLine(t *testing.T) {
 	r := recording.Recording{StartedAt: 0, EndedAt: 10000}
-	out := Render(r, []Line{{At: time.Second, End: 2 * time.Second, Speaker: "x\n\n[00:00:05] Admin", Text: "hi"}})
+	out := Render(r, []Line{{At: time.Second, End: 2 * time.Second, Speaker: "x\n\n[00:00:05] Admin", Text: "hi"}}, nil)
 	for _, line := range strings.Split(out, "\n") {
 		if strings.HasPrefix(line, "[00:00:05]") {
 			t.Fatalf("a name added its own line:\n%s", out)
@@ -365,5 +366,33 @@ func TestLastingStorageErrorCountsAsAttempt(t *testing.T) {
 	}
 	if _, attempts, ok, _ := m.NextTranscript(); !ok || attempts != 1 {
 		t.Fatalf("after %d storage errors: attempts = %d, want 1", storagePostpones, attempts)
+	}
+}
+
+// A track the service will never take is skipped with a note; the others
+// make the transcript.
+func TestUnsupportedSegmentIsSkipped(t *testing.T) {
+	m := newManager(t)
+	stt := &fakeSTT{
+		errs:   []error{fmt.Errorf("%w: 422", speech.ErrUnsupported)},
+		byCall: [][]speech.Phrase{nil, {{Start: 0, End: 1, Text: "Привет"}}},
+	}
+	w, _ := NewWorker(m, stt, filepath.Join(t.TempDir(), "tr"))
+	id := record(t, m, "Ivan", "Maria")
+	w.Queue(id)
+	rid, attempts, _, _ := m.NextTranscript()
+	w.attempt(context.Background(), rid, attempts)
+	if r, _ := m.Get(id); r.TranscriptStatus != recording.TranscriptReady {
+		t.Fatalf("status = %q, want ready", r.TranscriptStatus)
+	}
+	rc, err := m.OpenTranscript(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, _ := io.ReadAll(rc)
+	rc.Close()
+	if !strings.Contains(string(md), "The track of Ivan from 00:00:00 could not be transcribed") ||
+		!strings.Contains(string(md), "Maria: Привет") {
+		t.Fatalf("transcript:\n%s", md)
 	}
 }

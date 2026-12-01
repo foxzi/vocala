@@ -89,7 +89,7 @@ Env vars override YAML settings:
 | `VOCALA_S3_ACCESS_KEY`, `VOCALA_S3_SECRET_KEY` | | S3 keys |
 | `VOCALA_S3_INSECURE` | `false` | `true` for plain HTTP |
 | `VOCALA_RECORDING` | `false` | Set `true` or `1` to enable call recording |
-| `VOCALA_STT_URL` | *(disabled)* | Speech service for transcripts, e.g. `http://whisper:8000` |
+| `VOCALA_STT_URL` | *(disabled)* | Speech service for transcripts, e.g. `http://whisper:8000`, or the platform's API domain |
 | `VOCALA_STT_MODEL` | `Systran/faster-whisper-medium` | Whisper model |
 | `VOCALA_STT_LANGUAGE` | `ru` | Speech language; empty = detect |
 | `VOCALA_STT_BACKEND` | `speaches` | `speaches` (own whisper) or `platform` (the platform's transcription API) |
@@ -192,9 +192,10 @@ With Docker: set `VOCALA_STT_URL=http://whisper:8000` in `.env` and run `docker 
 - Timestamps are coarser: the platform answers with one phrase per piece of about 30 s, so a back-and-forth inside half a minute is grouped by speaker.
 - The daily limit counts every participant's track: an hour-long call of four is four hours of audio.
 - The platform's queue is shared and slow (hours for a long call). A segment may wait up to 6 h + 4× its length.
-- The platform has no language detection: an empty language means `ru`.
+- The platform has no language detection: an empty language means `ru`; anything but a 2–3 letter code turns transcription off.
 - The audio goes to the platform over HTTPS; the platform keeps the text for 7 days.
-- A refused key, used-up daily limit or unreachable platform postpones transcripts without failing them; after the limit Vocala waits until midnight UTC.
+- A refused key, used-up daily limit or unreachable platform postpones transcripts without failing them; after the limit Vocala waits until midnight UTC. A running job is remembered (`<tmp>/transcripts/platform-jobs.json`), so a restart does not upload it again.
+- A track the platform will never take is skipped with a note in the transcript: WebM tracks of the WebSocket fallback (the platform cannot read their length), tracks over 4.5 hours (keep `recording.max_hours` at 4 or less) or longer than the key's whole daily limit.
 
 ## Русский
 
@@ -230,7 +231,7 @@ Vocala настраивается через файл `config.yaml` и/или п
 | `VOCALA_S3_ACCESS_KEY`, `VOCALA_S3_SECRET_KEY` | | Ключи S3 |
 | `VOCALA_S3_INSECURE` | `false` | `true` — обычный HTTP |
 | `VOCALA_RECORDING` | `false` | `true` или `1`, чтобы включить запись звонков |
-| `VOCALA_STT_URL` | *(выключено)* | Сервис распознавания для расшифровок, например `http://whisper:8000` |
+| `VOCALA_STT_URL` | *(выключено)* | Сервис распознавания для расшифровок, например `http://whisper:8000`, или домен API платформы |
 | `VOCALA_STT_MODEL` | `Systran/faster-whisper-medium` | Модель Whisper |
 | `VOCALA_STT_LANGUAGE` | `ru` | Язык речи; пусто — определять |
 | `VOCALA_STT_BACKEND` | `speaches` | `speaches` (свой whisper) или `platform` (API распознавания платформы) |
@@ -292,6 +293,7 @@ SQLite создаётся автоматически при первом зап�
 - Время грубее: платформа отдаёт по фразе на кусок около 30 секунд, поэтому обмен репликами внутри полуминуты группируется по говорящим.
 - Суточный предел считает дорожку каждого участника: час звонка на четверых — четыре часа звука.
 - Очередь платформы общая и медленная (длинный звонок — часы). Сегмент ждёт до 6 ч + 4× его длины.
-- Определять язык платформа не умеет: пустой язык — `ru`.
+- Определять язык платформа не умеет: пустой язык — `ru`; не код из 2–3 букв — распознавание выключается.
 - Звук уходит на платформу по HTTPS; текст платформа хранит 7 дней.
-- Отказ ключа, исчерпанный предел или недоступная платформа откладывают расшифровку, а не проваливают её; после предела Vocala ждёт полуночи по UTC.
+- Отказ ключа, исчерпанный предел или недоступная платформа откладывают расшифровку, а не проваливают её; после предела Vocala ждёт полуночи по UTC. Идущее задание запоминается (`<tmp>/transcripts/platform-jobs.json`), перезапуск не выгружает его заново.
+- Дорожка, которую платформа не возьмёт никогда, пропускается с пометкой в расшифровке: WebM запасного пути через WebSocket (платформа не может прочитать их длину), дорожки длиннее 4,5 часа (держите `recording.max_hours` не больше 4) или длиннее всего суточного предела ключа.

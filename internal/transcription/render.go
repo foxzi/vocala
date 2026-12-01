@@ -13,6 +13,13 @@ import (
 // one line: Whisper splits speech at short pauses.
 const mergeGap = 2 * time.Second
 
+// Skipped is a participant's track the speech service could not take.
+type Skipped struct {
+	At      time.Duration // from the start of the recording
+	Speaker string
+	Reason  string
+}
+
 // Line is a phrase placed on the recording's timeline.
 type Line struct {
 	At      time.Duration // from the start of the recording
@@ -25,7 +32,7 @@ type Line struct {
 // Markdown:
 //
 //	[00:01:23] Ivan: …
-func Render(r recording.Recording, lines []Line) string {
+func Render(r recording.Recording, lines []Line, skipped []Skipped) string {
 	sort.SliceStable(lines, func(i, j int) bool { return lines[i].At < lines[j].At })
 	merged := make([]Line, 0, len(lines))
 	for _, l := range lines {
@@ -45,6 +52,9 @@ func Render(r recording.Recording, lines []Line) string {
 		fmt.Fprintf(&b, "Duration: %s. ", clock(time.Duration(r.EndedAt-r.StartedAt)*time.Millisecond))
 	}
 	fmt.Fprintf(&b, "Participants: %s.\n\n", oneLine(strings.Join(speakers(r), ", ")))
+	for _, s := range skipped {
+		fmt.Fprintf(&b, "_The track of %s from %s %s._\n\n", oneLine(s.Speaker), clock(s.At), s.Reason)
+	}
 	if len(merged) == 0 {
 		b.WriteString("_No speech was recognized._\n")
 		return b.String()
