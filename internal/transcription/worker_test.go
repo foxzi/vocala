@@ -134,9 +134,10 @@ func TestTranscribesRecordingOnStop(t *testing.T) {
 	if len(r.Segments) != 2 || stt.calls != 2 {
 		t.Fatalf("segments = %d, service calls = %d", len(r.Segments), stt.calls)
 	}
-	for _, f := range stt.formats {
-		if f != "segment.ogg" {
-			t.Errorf("filename = %q, want segment.ogg", f)
+	// One name per segment: a service with jobs resumes by it.
+	for i, f := range stt.formats {
+		if want := fmt.Sprintf("segment-%d.ogg", r.Segments[i].ID); f != want {
+			t.Errorf("filename = %q, want %s", f, want)
 		}
 	}
 	rc, err := m.OpenTranscript(context.Background(), id)
@@ -260,7 +261,7 @@ func TestRenderMergesAndOrders(t *testing.T) {
 		{At: 4 * time.Second, End: 6 * time.Second, Speaker: "Ivan", Text: "Кто первый?"},
 		{At: 61 * time.Second, End: 63 * time.Second, Speaker: "Ivan", Text: "Всё."},
 	}
-	got := Render(r, lines)
+	got := Render(r, lines, nil)
 	want := "# Transcript, " + time.UnixMilli(r.StartedAt).Format("2006-01-02 15:04 MST") + "\n\n" +
 		"Duration: 00:01:05. Participants: Ivan, Maria.\n\n" +
 		"[00:00:01] Ivan: Начнём. Кто первый?\n\n" +
@@ -269,7 +270,129 @@ func TestRenderMergesAndOrders(t *testing.T) {
 	if got != want {
 		t.Fatalf("Render:\n%s\nwant:\n%s", got, want)
 	}
-	if empty := Render(r, nil); !strings.Contains(empty, "No speech was recognized") {
+	if empty := Render(r, nil, nil); !strings.Contains(empty, "No speech was recognized") {
 		t.Fatalf("empty transcript:\n%s", empty)
+	}
+}
+
+// A retry after a failed segment does not recognize the segments that
+// already went through again.
+func TestRetryRedoesOnlyFailedSegments(t *testing.T) {
+	m := newManager(t)
+	boom := errors.New("service answered 500")
+	stt := &fakeSTT{errs: []error{nil, boom}}
+	w, _ := NewWorker(m, stt, filepath.Join(t.TempDir(), "tr"))
+	id := record(t, m, "Ivan", "Maria")
+	w.Queue(id)
+	for i := 0; i < 2; i++ {
+		rid, attempts, ok, err := m.NextTranscript()
+		if !ok || err != nil {
+			t.Fatalf("NextTranscript = %d, %v, %v", rid, ok, err)
+		}
+		w.attempt(context.Background(), rid, attempts)
+	}
+	if r, _ := m.Get(id); r.TranscriptStatus != recording.TranscriptReady {
+		t.Fatalf("status = %q, want ready", r.TranscriptStatus)
+	}
+	if stt.calls != 3 {
+		t.Fatalf("speech calls = %d, want 3: two segments, then only the failed one", stt.calls)
+	}
+}
+
+// failingOpen is storage that cannot hand files over (outage).
+type failingOpen struct{ storage.Blobs }
+
+func (failingOpen) Open(context.Context, string) (io.ReadCloser, error) {
+	return nil, errors.New("connection refused")
+}
+
+func TestStorageOutageIsNotAnAttempt(t *testing.T) {
+	dir := t.TempDir()
+	database.Init(filepath.Join(dir, "test.db"))
+	t.Cleanup(func() { database.DB.Close() })
+	local, err := storage.NewLocal(filepath.Join(dir, "storage"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := recording.NewManager(database.DB, failingOpen{local}, recording.Config{TmpDir: filepath.Join(dir, "storage", "tmp")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stt := &fakeSTT{}
+	w, _ := NewWorker(m, stt, filepath.Join(t.TempDir(), "tr"))
+	id := record(t, m, "Ivan")
+	w.Queue(id)
+	rid, attempts, _, _ := m.NextTranscript()
+	w.attempt(context.Background(), rid, attempts)
+	rid, attempts, ok, _ := m.NextTranscript()
+	if !ok || rid != id || attempts != 0 {
+		t.Fatalf("after a storage outage: job %d ok=%v attempts=%d, want queued with 0 attempts", rid, ok, attempts)
+	}
+}
+
+func TestRenderKeepsNamesOnOneLine(t *testing.T) {
+	r := recording.Recording{StartedAt: 0, EndedAt: 10000}
+	out := Render(r, []Line{{At: time.Second, End: 2 * time.Second, Speaker: "x\n\n[00:00:05] Admin", Text: "hi"}}, nil)
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "[00:00:05]") {
+			t.Fatalf("a name added its own line:\n%s", out)
+		}
+	}
+}
+
+// A storage error that does not pass counts as an attempt now and then,
+// so one unreadable recording cannot hold the head of the queue forever.
+func TestLastingStorageErrorCountsAsAttempt(t *testing.T) {
+	dir := t.TempDir()
+	database.Init(filepath.Join(dir, "test.db"))
+	t.Cleanup(func() { database.DB.Close() })
+	local, err := storage.NewLocal(filepath.Join(dir, "storage"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := recording.NewManager(database.DB, failingOpen{local}, recording.Config{TmpDir: filepath.Join(dir, "storage", "tmp")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, _ := NewWorker(m, &fakeSTT{}, filepath.Join(t.TempDir(), "tr"))
+	id := record(t, m, "Ivan")
+	w.Queue(id)
+	for i := 0; i < storagePostpones; i++ {
+		rid, attempts, ok, _ := m.NextTranscript()
+		if !ok || rid != id {
+			t.Fatalf("NextTranscript = %d, %v", rid, ok)
+		}
+		w.attempt(context.Background(), rid, attempts)
+	}
+	if _, attempts, ok, _ := m.NextTranscript(); !ok || attempts != 1 {
+		t.Fatalf("after %d storage errors: attempts = %d, want 1", storagePostpones, attempts)
+	}
+}
+
+// A track the service will never take is skipped with a note; the others
+// make the transcript.
+func TestUnsupportedSegmentIsSkipped(t *testing.T) {
+	m := newManager(t)
+	stt := &fakeSTT{
+		errs:   []error{fmt.Errorf("%w: 422", speech.ErrUnsupported)},
+		byCall: [][]speech.Phrase{nil, {{Start: 0, End: 1, Text: "Привет"}}},
+	}
+	w, _ := NewWorker(m, stt, filepath.Join(t.TempDir(), "tr"))
+	id := record(t, m, "Ivan", "Maria")
+	w.Queue(id)
+	rid, attempts, _, _ := m.NextTranscript()
+	w.attempt(context.Background(), rid, attempts)
+	if r, _ := m.Get(id); r.TranscriptStatus != recording.TranscriptReady {
+		t.Fatalf("status = %q, want ready", r.TranscriptStatus)
+	}
+	rc, err := m.OpenTranscript(context.Background(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	md, _ := io.ReadAll(rc)
+	rc.Close()
+	if !strings.Contains(string(md), "The track of Ivan from 00:00:00 could not be transcribed") ||
+		!strings.Contains(string(md), "Maria: Привет") {
+		t.Fatalf("transcript:\n%s", md)
 	}
 }

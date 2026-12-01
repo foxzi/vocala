@@ -405,10 +405,15 @@ func TestOpusSamples(t *testing.T) {
 		{[]byte{0x18}, 2880},       // SILK NB 60 ms
 		{[]byte{0xF9}, 1920},       // two CELT 20 ms frames
 		{[]byte{0xFB, 0x03}, 2880}, // code 3, three frames
+		{[]byte{0xFB}, 0},          // code 3 without the frame count
+		{[]byte{0xFB, 0x00}, 0},    // code 3, zero frames
+		{[]byte{0x1B, 0x03}, 0},    // three SILK 60 ms frames: 180 ms
+		{nil, 0},
 	}
 	for _, c := range cases {
-		if got := opusSamples(c.payload); got != c.want {
-			t.Errorf("opusSamples(%x) = %d, want %d", c.payload, got, c.want)
+		got, ok := opusSamples(c.payload)
+		if got != c.want || ok != (c.want > 0) {
+			t.Errorf("opusSamples(%x) = %d, %v, want %d", c.payload, got, ok, c.want)
 		}
 	}
 }
@@ -791,4 +796,216 @@ func TestDiskErrorAsksWebSocketClientForNewStream(t *testing.T) {
 	os.Remove(blocker)
 	f.m.Stop(1)
 	f.m.Wait()
+}
+
+// A lost announcement of a new stream must not glue its chunks onto the
+// previous stream's file; the client is asked for another stream.
+func TestLostStreamAnnouncementDoesNotJoinStreams(t *testing.T) {
+	old := gapRestart
+	gapRestart = 20 * time.Millisecond
+	t.Cleanup(func() { gapRestart = old })
+	f := newFixture(t)
+	asked := make(chan struct{}, 4)
+	f.m.OnStreamBroken(func(_, _ int64) { asked <- struct{}{} })
+	if _, err := f.m.Start(1, 1, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	f.m.MediaStreamStarted(1, "ws-5", "webm")
+	f.m.MediaChunk(1, 5, "phone", "ws-5", []byte("h1"))
+	f.m.MediaChunk(1, 5, "phone", "ws-5", []byte("a"))
+	f.m.MediaChunkLost(1, "ws-5") // the rate limit dropped ws_media_stream
+	f.m.MediaChunk(1, 5, "phone", "ws-5", []byte("h2"))
+	f.m.MediaChunk(1, 5, "phone", "ws-5", []byte("b"))
+	select {
+	case <-asked:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the client was never asked for a new stream")
+	}
+	f.m.MediaStreamStarted(1, "ws-5", "webm")
+	f.m.MediaChunk(1, 5, "phone", "ws-5", []byte("h3"))
+
+	if got := segmentContents(t, f.m, stopAndList(t, f.m, 1)[0]); len(got) != 2 || got[0] != "h1a" || got[1] != "h3" {
+		t.Fatalf("segments = %q, want [h1a h3]", got)
+	}
+}
+
+// A chunk lost at the very end of a stream ends that stream only.
+func TestLossAtStreamEndKeepsNextStream(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.m.Start(1, 1, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	f.m.MediaStreamStarted(1, "ws-5", "webm")
+	f.m.MediaChunk(1, 5, "phone", "ws-5", []byte("h1"))
+	f.m.MediaChunk(1, 5, "phone", "ws-5", []byte("a"))
+	f.m.MediaChunkLost(1, "ws-5")
+	f.m.MediaStreamStarted(1, "ws-5", "webm")
+	f.m.MediaChunk(1, 5, "phone", "ws-5", []byte("h2"))
+	f.m.MediaChunk(1, 5, "phone", "ws-5", []byte("b"))
+
+	if got := segmentContents(t, f.m, stopAndList(t, f.m, 1)[0]); len(got) != 2 || got[0] != "h1a" || got[1] != "h2b" {
+		t.Fatalf("segments = %q, want [h1a h2b]", got)
+	}
+}
+
+func segmentContents(t *testing.T, m *Manager, rec Recording) []string {
+	t.Helper()
+	var got []string
+	for _, seg := range rec.Segments {
+		rc, _, err := m.OpenSegment(context.Background(), rec.ID, seg.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data, _ := io.ReadAll(rc)
+		rc.Close()
+		got = append(got, string(data))
+	}
+	return got
+}
+
+// A malformed Opus packet is the sender's, not a disk error: the track
+// keeps recording.
+func TestMalformedOpusPacketIsSkipped(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.m.Start(1, 1, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	talk(t, f.m, 1, 1, "alice", "a", 0, 10)
+	bad := rtp.Packet{Header: rtp.Header{Version: 2, SequenceNumber: 10, Timestamp: 10 * 960}, Payload: []byte{0xFB, 0x00}}
+	raw, _ := bad.Marshal()
+	f.m.AudioPacket(1, 1, "alice", "a", raw)
+	talk(t, f.m, 1, 1, "alice", "a", 11*960, 40)
+
+	list := stopAndList(t, f.m, 1)
+	if list[0].Status != StatusReady || len(list[0].Segments) != 1 {
+		t.Fatalf("status %s, segments %d; want ready with one segment", list[0].Status, len(list[0].Segments))
+	}
+	if d := list[0].Segments[0].DurationMs; d != 1020 {
+		t.Fatalf("duration = %d ms, want 1020: the bad packet's 20 ms as silence", d)
+	}
+}
+
+// A partly stored recording is not transcribed until the rest is stored:
+// its transcript would never be redone.
+func TestFailedRecordingWaitsForTranscript(t *testing.T) {
+	blobs := &flakyBlobs{}
+	m := flakyFixture(t, blobs)
+	if _, err := m.Start(1, 1, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	talk(t, m, 1, 1, "alice", "a", 0, 10)
+	m.AudioTrackEnded(1, "a")
+	waitFor(t, func() bool {
+		r, _ := m.List(1, 1)
+		return len(r) == 1 && len(r[0].Segments) == 1
+	})
+	blobs.mu.Lock()
+	blobs.down = true
+	blobs.mu.Unlock()
+	talk(t, m, 1, 2, "bob", "b", 0, 10)
+	list := stopAndList(t, m, 1)
+	if list[0].Status != StatusFailed {
+		t.Fatalf("status = %s, want failed", list[0].Status)
+	}
+	if queued, err := m.QueueTranscript(list[0].ID); queued || err != nil {
+		t.Fatalf("QueueTranscript of a partly stored recording = %v, %v", queued, err)
+	}
+	blobs.mu.Lock()
+	blobs.down = false
+	blobs.mu.Unlock()
+	if err := m.RetryFailedUploads(); err != nil {
+		t.Fatal(err)
+	}
+	if queued, err := m.QueueTranscript(list[0].ID); !queued || err != nil {
+		t.Fatalf("QueueTranscript once stored = %v, %v", queued, err)
+	}
+}
+
+// A crash that left nothing behind removes the recording, as a stop
+// without audio does.
+func TestRecoveryWithoutAudioRemovesRecording(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.m.Start(1, 1, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	talk(t, f.m, 1, 1, "alice", "a", 0, 10)
+	waitFor(t, func() bool {
+		entries, _ := os.ReadDir(f.m.sessionTmpDir(1))
+		return len(entries) == 1
+	})
+	time.Sleep(50 * time.Millisecond)
+	os.RemoveAll(f.m.sessionTmpDir(1)) // lost with the crash
+	g := reopen(t, f.dir)
+	if err := g.m.RecoverInterrupted(); err != nil {
+		t.Fatal(err)
+	}
+	if list, _ := g.m.List(1, 10); len(list) != 0 {
+		t.Fatalf("recordings = %+v, want none", list)
+	}
+}
+
+func TestNoRecordingStartsAfterStopAll(t *testing.T) {
+	f := newFixture(t)
+	f.m.StopAll()
+	if _, err := f.m.Start(1, 1, "alice"); !errors.Is(err, ErrClosing) {
+		t.Fatalf("Start after StopAll = %v, want ErrClosing", err)
+	}
+}
+
+// The announcement of the stream asked for after a loss can be lost too;
+// the client is asked again instead of dropping out of the recording.
+func TestLostRestartAnnouncementAsksAgain(t *testing.T) {
+	old := gapRestart
+	gapRestart = 20 * time.Millisecond
+	t.Cleanup(func() { gapRestart = old })
+	f := newFixture(t)
+	asked := make(chan struct{}, 4)
+	f.m.OnStreamBroken(func(_, _ int64) { asked <- struct{}{} })
+	if _, err := f.m.Start(1, 1, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	wait := func() {
+		t.Helper()
+		select {
+		case <-asked:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the client was never asked for a new stream")
+		}
+	}
+	f.m.MediaStreamStarted(1, "ws-5", "webm")
+	f.m.MediaChunk(1, 5, "phone", "ws-5", []byte("h1"))
+	f.m.MediaChunkLost(1, "ws-5")
+	f.m.MediaChunk(1, 5, "phone", "ws-5", []byte("x"))
+	wait()
+	f.m.MediaChunkLost(1, "ws-5") // the requested stream's announcement
+	f.m.MediaChunk(1, 5, "phone", "ws-5", []byte("h2"))
+	wait()
+	f.m.MediaStreamStarted(1, "ws-5", "webm")
+	f.m.MediaChunk(1, 5, "phone", "ws-5", []byte("h3"))
+
+	if got := segmentContents(t, f.m, stopAndList(t, f.m, 1)[0]); len(got) != 2 || got[0] != "h1" || got[1] != "h3" {
+		t.Fatalf("segments = %q, want [h1 h3]", got)
+	}
+}
+
+// A retried upload keeps the exact length saved before the outage, not
+// the estimate from the file's age.
+func TestRetriedUploadKeepsDuration(t *testing.T) {
+	blobs := &flakyBlobs{down: true}
+	m := flakyFixture(t, blobs)
+	if _, err := m.Start(1, 1, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	talk(t, m, 1, 1, "alice", "a", 0, 100) // 2 s of RTP time, sent at once
+	stopAndList(t, m, 1)
+	blobs.mu.Lock()
+	blobs.down = false
+	blobs.mu.Unlock()
+	if err := m.RetryFailedUploads(); err != nil {
+		t.Fatal(err)
+	}
+	list, _ := m.List(1, 1)
+	if len(list[0].Segments) != 1 || list[0].Segments[0].DurationMs != 2000 {
+		t.Fatalf("segments = %+v, want one of 2000 ms", list[0].Segments)
+	}
 }

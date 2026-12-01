@@ -63,9 +63,11 @@ recording:
   retention_days: 30        # delete older recordings (0 = keep forever)
 
 transcription:
+  backend: "speaches"       # speaches (own whisper) or platform
   url: ""                   # speech service, e.g. http://whisper:8000; empty = off
-  model: "Systran/faster-whisper-medium"
-  language: "ru"            # empty = detect
+  model: "Systran/faster-whisper-medium"  # speaches only
+  key: ""                   # platform only; better VOCALA_STT_KEY
+  language: "ru"            # empty = detect (speaches) or ru (platform)
 ```
 
 ### Environment Variables
@@ -87,9 +89,11 @@ Env vars override YAML settings:
 | `VOCALA_S3_ACCESS_KEY`, `VOCALA_S3_SECRET_KEY` | | S3 keys |
 | `VOCALA_S3_INSECURE` | `false` | `true` for plain HTTP |
 | `VOCALA_RECORDING` | `false` | Set `true` or `1` to enable call recording |
-| `VOCALA_STT_URL` | *(disabled)* | Speech service for transcripts, e.g. `http://whisper:8000` |
+| `VOCALA_STT_URL` | *(disabled)* | Speech service for transcripts, e.g. `http://whisper:8000`, or the platform's API domain |
 | `VOCALA_STT_MODEL` | `Systran/faster-whisper-medium` | Whisper model |
 | `VOCALA_STT_LANGUAGE` | `ru` | Speech language; empty = detect |
+| `VOCALA_STT_BACKEND` | `speaches` | `speaches` (own whisper) or `platform` (the platform's transcription API) |
+| `VOCALA_STT_KEY` | | Platform API key (`platform` backend) |
 
 ### Call Recording
 
@@ -175,13 +179,23 @@ SQLite database is created automatically on first run. WAL mode is enabled for c
 
 Recordings and transcripts go to `storage.backend`: a local directory (default) or any S3-compatible storage — AWS S3, Yandex Object Storage, Selectel, MinIO, SeaweedFS, Garage. The bucket must exist; Vocala checks it at startup. A missing bucket or wrong keys turn recording off with an error in the log, while calls keep working; a storage that does not answer yet (still starting) only gives a warning, and uploads are retried. Files being recorded are written to the local disk first (`recording.tmp_dir`) and uploaded when a participant's track ends. If the storage is down at that moment, the upload is retried for a few minutes; after that the recording is marked failed, the file stays on disk and is uploaded again every 10 minutes until it succeeds. Playback reads the object with range requests, so seeking works. The default prefix is `vocala/`; an endpoint given as a URL (`https://…`) is accepted.
 
-Switching the backend does not move existing recordings: they stay in the old place and are not shown as playable until retention removes their rows. Copy them to the new storage under the same keys (`recordings/<id>/...`) if you need them.
+Switching the backend does not move existing recordings: they stay in the old place, still listed, but their audio and transcripts answer 404 until retention removes their rows. Copy them to the new storage under the same keys (`recordings/<id>/...`) if you need them.
 
 ### Transcripts
 
 With `transcription.url` set, every finished recording is transcribed by a self-hosted speech service — [speaches](https://github.com/speaches-ai/speaches) with faster-whisper on the CPU, the same setup as our platform. Each participant's track is recognized separately, so the transcript knows who spoke; the lines are laid out on the call's timeline (`[00:01:23] Ivan: …`). One recording at a time, in the background; when it is done, the channel chat gets a notice and **Recordings** shows the text and a `.md` download.
 
 With Docker: set `VOCALA_STT_URL=http://whisper:8000` in `.env` and run `docker compose --profile stt up -d`. The `whisper` service needs up to 4 CPUs and 4 GB of RAM and downloads the model (1.5 GB for medium) from Hugging Face on first start. Audio does not leave your network.
+
+**Through the platform instead.** With `transcription.backend: platform`, `url` set to the platform's API domain (e.g. `https://api.platforma.example`) and a platform API key in `VOCALA_STT_KEY`, Vocala needs no whisper of its own: each track goes to the platform's meeting transcription API (`POST /v1/audio/jobs`, platform ADR-0061), which recognizes it at low priority, behind its users' voice input. A service key from *Administration → Service keys* is the one to use; transcription is off for a new key until the admin turns it on and sets the daily minutes. Things to know:
+
+- Timestamps: a platform with nemoagent/platform#85 returns Whisper's phrases and Vocala uses them; an older one answers with one phrase per piece of about 30 s, so a back-and-forth inside half a minute is grouped by speaker.
+- The daily limit counts every participant's track: an hour-long call of four is four hours of audio.
+- The platform's queue is shared and slow (hours for a long call). A segment may wait up to 6 h + 4× its length.
+- The platform has no language detection: an empty language means `ru`; anything but a 2–3 letter code turns transcription off.
+- The audio goes to the platform over HTTPS; the platform keeps the text for 7 days.
+- A refused key, used-up daily limit or unreachable platform postpones transcripts without failing them; after the limit Vocala waits until midnight UTC. A running job is remembered (`<tmp>/transcripts/platform-jobs.json`), so a restart does not upload it again.
+- A track the platform will never take is skipped with a note in the transcript: WebM tracks of the WebSocket fallback on a platform without nemoagent/platform#85 (it cannot read their length), tracks over 4.5 hours (keep `recording.max_hours` at 4 or less) or longer than the key's whole daily limit.
 
 ## Русский
 
@@ -217,9 +231,11 @@ Vocala настраивается через файл `config.yaml` и/или п
 | `VOCALA_S3_ACCESS_KEY`, `VOCALA_S3_SECRET_KEY` | | Ключи S3 |
 | `VOCALA_S3_INSECURE` | `false` | `true` — обычный HTTP |
 | `VOCALA_RECORDING` | `false` | `true` или `1`, чтобы включить запись звонков |
-| `VOCALA_STT_URL` | *(выключено)* | Сервис распознавания для расшифровок, например `http://whisper:8000` |
+| `VOCALA_STT_URL` | *(выключено)* | Сервис распознавания для расшифровок, например `http://whisper:8000`, или домен API платформы |
 | `VOCALA_STT_MODEL` | `Systran/faster-whisper-medium` | Модель Whisper |
 | `VOCALA_STT_LANGUAGE` | `ru` | Язык речи; пусто — определять |
+| `VOCALA_STT_BACKEND` | `speaches` | `speaches` (свой whisper) или `platform` (API распознавания платформы) |
+| `VOCALA_STT_KEY` | | Ключ API платформы (вариант `platform`) |
 
 ### Запись звонков
 
@@ -271,3 +287,13 @@ SQLite создаётся автоматически при первом зап�
 Если задан `transcription.url`, каждая законченная запись расшифровывается своим сервисом распознавания — [speaches](https://github.com/speaches-ai/speaches) с faster-whisper на процессоре, как в нашей платформе. Дорожка каждого участника распознаётся отдельно, поэтому расшифровка знает, кто говорил; строки раскладываются по времени звонка (`[00:01:23] Иван: …`). По одной записи, в фоне; по готовности в чат канала приходит сообщение, а в **Recordings** — текст и скачивание `.md`.
 
 В Docker: `VOCALA_STT_URL=http://whisper:8000` в `.env` и `docker compose --profile stt up -d`. Сервису `whisper` нужно до 4 процессоров и 4 ГБ памяти; модель (1,5 ГБ для medium) скачивается с Hugging Face при первом запуске. Звук не покидает вашу сеть.
+
+**Через платформу.** С `transcription.backend: platform`, адресом API платформы в `url` (например `https://api.platforma.example`) и ключом API платформы в `VOCALA_STT_KEY` свой whisper не нужен: каждая дорожка уходит в API распознавания совещаний платформы (`POST /v1/audio/jobs`, ADR-0061 платформы), где распознаётся с низким приоритетом, после голосового ввода её пользователей. Нужен служебный ключ («Администрирование → Служебные ключи»); у нового ключа распознавание выключено, пока администратор его не включит и не задаст минуты в сутки. Что учесть:
+
+- Время: платформа с nemoagent/platform#85 отдаёт фразы whisper, и Vocala берёт их; старая — по фразе на кусок около 30 секунд, тогда обмен репликами внутри полуминуты группируется по говорящим.
+- Суточный предел считает дорожку каждого участника: час звонка на четверых — четыре часа звука.
+- Очередь платформы общая и медленная (длинный звонок — часы). Сегмент ждёт до 6 ч + 4× его длины.
+- Определять язык платформа не умеет: пустой язык — `ru`; не код из 2–3 букв — распознавание выключается.
+- Звук уходит на платформу по HTTPS; текст платформа хранит 7 дней.
+- Отказ ключа, исчерпанный предел или недоступная платформа откладывают расшифровку, а не проваливают её; после предела Vocala ждёт полуночи по UTC. Идущее задание запоминается (`<tmp>/transcripts/platform-jobs.json`), перезапуск не выгружает его заново.
+- Дорожка, которую платформа не возьмёт никогда, пропускается с пометкой в расшифровке: WebM запасного пути через WebSocket на платформе без nemoagent/platform#85 (она не может прочитать их длину), дорожки длиннее 4,5 часа (держите `recording.max_hours` не больше 4) или длиннее всего суточного предела ключа.

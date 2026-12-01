@@ -54,10 +54,16 @@ async function toggleRecording() {
     if (ok) sendWS({ type: 'recording_start' });
 }
 
+// Recordings this client saw stop; ids only grow, so a set is enough.
+const stoppedRecordings = new Set();
+
 // The server sends recording_state when a recording starts or stops, and
 // to every participant who joins the call.
 function handleRecordingState(msg) {
     if (msg.channel_id !== activeCallChannelID) return;
+    // The "started" of a recording can arrive after its own "stopped".
+    if (msg.active && stoppedRecordings.has(msg.recording_id)) return;
+    if (!msg.active && msg.recording_id) stoppedRecordings.add(msg.recording_id);
     // A "stopped" of an earlier recording can arrive after the next one
     // started; it must not hide the indicator of the running one.
     if (!msg.active && msg.recording_id && recordingState.active &&
@@ -147,9 +153,13 @@ function formatRecordingDuration(ms) {
 
 async function refreshRecordings(body) {
     if (!document.body.contains(body)) return; // modal closed
+    const query = body.dataset.query;
     try {
-        const res = await fetch(`/api/recordings?${body.dataset.query}`, { credentials: 'same-origin' });
-        if (res.ok) renderRecordingsList(body, await res.json());
+        const res = await fetch(`/api/recordings?${query}`, { credentials: 'same-origin' });
+        if (!res.ok) return;
+        const recordings = await res.json();
+        // Not a list the user switched away from (Mine / All) meanwhile.
+        if (body.dataset.query === query) renderRecordingsList(body, recordings);
     } catch (_) {}
 }
 
@@ -210,13 +220,15 @@ async function openRecordings(channelID) {
         body.textContent = 'Loading…';
         refreshRecordings(body);
     }));
+    const query = body.dataset.query;
     try {
-        const res = await fetch(`/api/recordings?${body.dataset.query}`, { credentials: 'same-origin' });
+        const res = await fetch(`/api/recordings?${query}`, { credentials: 'same-origin' });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        renderRecordingsList(body, await res.json());
+        const recordings = await res.json();
+        if (body.dataset.query === query) renderRecordingsList(body, recordings);
     } catch (err) {
         console.error('Failed to load recordings:', err);
-        body.textContent = 'Failed to load recordings.';
+        if (body.dataset.query === query) body.textContent = 'Failed to load recordings.';
     }
 }
 
@@ -284,7 +296,8 @@ function renderRecording(rec, showChannel) {
         for (const seg of rec.segments) {
             list.appendChild(renderSegment(rec, seg));
         }
-        if (window.VOCALA_TRANSCRIPTION && rec.segments.length) {
+        // A partly saved recording is transcribed once the rest is stored.
+        if (window.VOCALA_TRANSCRIPTION && rec.segments.length && rec.status === 'ready') {
             card.appendChild(renderTranscriptBlock(rec));
         }
     }

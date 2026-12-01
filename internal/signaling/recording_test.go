@@ -78,3 +78,18 @@ func TestRecordingSurvivesShortEmptyChannel(t *testing.T) {
 		t.Fatal("recording still running in a channel empty for longer than the grace")
 	}
 }
+
+// The last participant left while the recording was being created: their
+// leave saw no recording. The start arms the stop itself.
+func TestRecordingStartedAsChannelEmptiedStops(t *testing.T) {
+	m := withRecorder(t)
+	const ch = 502
+	if _, err := m.Start(ch, 1, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	stopWhenEmpty(ch) // what handleRecordingStart does after Start
+	time.Sleep(emptyGrace + 300*time.Millisecond)
+	if m.State(ch).Active {
+		t.Fatal("recording still running in a channel nobody is in")
+	}
+}
