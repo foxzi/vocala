@@ -126,6 +126,12 @@ func NewManager(db *sql.DB, blobs storage.Blobs, cfg Config) (*Manager, error) {
 	if err := os.MkdirAll(cfg.TmpDir, 0o750); err != nil {
 		return nil, fmt.Errorf("recording: create %s: %w", cfg.TmpDir, err)
 	}
+	// Copies of tracks a mix left behind when the process died.
+	if leftovers, _ := filepath.Glob(filepath.Join(cfg.TmpDir, "mix-*")); len(leftovers) > 0 {
+		for _, d := range leftovers {
+			os.RemoveAll(d)
+		}
+	}
 	if cfg.Policy == nil {
 		cfg.Policy = settings.Defaults
 	}

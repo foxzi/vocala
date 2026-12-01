@@ -94,6 +94,7 @@ func setupRecording() {
 	signaling.SetRecorder(m)
 	logger.Info("recording: enabled, files in %s", where)
 
+	m.QueueUnmixed()
 	go m.RunMixer(context.Background())
 	go m.BackfillTranscriptLines(context.Background())
 	go func() {

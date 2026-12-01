@@ -29,14 +29,18 @@ func (r Retention) String() string {
 // after audio_retention_days in any case; the mixed file after
 // audio_retention_days. With dryRun it only counts.
 func (m *Manager) Retain(p settings.Policy, now time.Time, dryRun bool) (Retention, error) {
-	m.maintenance.Lock()
-	defer m.maintenance.Unlock()
+	if !dryRun { // a count needs no lock: an admin page must not wait for uploads
+		m.maintenance.Lock()
+		defer m.maintenance.Unlock()
+	}
 	var out Retention
 	nowMs := now.UnixMilli()
 
 	if days := p.TranscriptRetentionDays; days > 0 {
 		cutoff := now.AddDate(0, 0, -days).UnixMilli()
-		ids, err := m.recordingIDs(`SELECT id FROM recordings WHERE started_at_ms < ? AND status != ?`, cutoff, StatusRecording)
+		// From the end of the call, like the audio's days.
+		ids, err := m.recordingIDs(`SELECT id FROM recordings WHERE status != ?
+			AND (CASE WHEN ended_at_ms > 0 THEN ended_at_ms ELSE started_at_ms END) < ?`, StatusRecording, cutoff)
 		if err != nil {
 			return out, err
 		}
@@ -74,7 +78,7 @@ func (m *Manager) Retain(p settings.Policy, now time.Time, dryRun bool) (Retenti
 		return out, err
 	}
 
-	mixing := m.Mixing()
+	mixing := m.ffmpeg != "" && p.MixEnabled // p may be a preview of new settings
 	for _, r := range recs {
 		age := time.Duration(nowMs-r.endedAt) * time.Millisecond
 		audioExpired := p.AudioRetentionDays > 0 && age >= time.Duration(p.AudioRetentionDays)*24*time.Hour
@@ -83,24 +87,29 @@ func (m *Manager) Retain(p settings.Policy, now time.Time, dryRun bool) (Retenti
 		tracksDone := mixing && r.mix == MixReady &&
 			(r.transcript == TranscriptReady || !m.transcribing.Load()) &&
 			age >= time.Duration(p.TracksRetentionHours)*time.Hour
+		// A failure (storage down) leaves the recording to the next pass:
+		// it must not be marked as having no audio while files remain.
+		failed := false
 		if audioExpired || tracksDone {
 			n, err := m.dropTracks(r.id, dryRun)
+			out.Tracks += n
 			if err != nil {
 				logger.Error("recording: retention, tracks of %d: %v", r.id, err)
-			} else {
-				out.Tracks += n
+				failed = true
 			}
 		}
 		if audioExpired && r.mix == MixReady {
 			if !dryRun {
 				if err := m.dropMix(r.id); err != nil {
 					logger.Error("recording: retention, mix of %d: %v", r.id, err)
-					continue
+					failed = true
 				}
 			}
-			out.Mixes++
+			if !failed {
+				out.Mixes++
+			}
 		}
-		if audioExpired && !dryRun {
+		if audioExpired && !dryRun && !failed {
 			// Tracks a storage outage left on the local disk go too: the
 			// upload retry must not bring them back.
 			_ = os.RemoveAll(m.sessionTmpDir(r.id))

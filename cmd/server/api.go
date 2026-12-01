@@ -156,11 +156,11 @@ func clampLimit(v string, def, max int) int {
 type listQuery struct {
 	from, to, channelID int64
 	participant         string
-	limit               int
+	limit, offset       int
 }
 
 func listRecordings(c apiCaller, q listQuery) ([]recordingAPI, error) {
-	list, err := recorder.ListAccessible(c.user.ID, q.from, q.to, q.channelID, q.participant, q.limit)
+	list, err := recorder.ListAccessible(c.user.ID, q.from, q.to, q.channelID, q.participant, q.limit, q.offset)
 	if err != nil {
 		return nil, err
 	}
@@ -171,7 +171,7 @@ func listRecordings(c apiCaller, q listQuery) ([]recordingAPI, error) {
 	return out, nil
 }
 
-// handleAPIRecordings: GET /api/v1/recordings?from=&to=&channel=&participant=&limit=
+// handleAPIRecordings: GET /api/v1/recordings?from=&to=&channel=&participant=&limit=&offset=
 func handleAPIRecordings(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	from, err1 := parseTime(q.Get("from"))
@@ -181,7 +181,8 @@ func handleAPIRecordings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	chID, _ := strconv.ParseInt(q.Get("channel"), 10, 64)
-	list, err := listRecordings(callerOf(r), listQuery{from, to, chID, q.Get("participant"), clampLimit(q.Get("limit"), 50, 200)})
+	offset, _ := strconv.Atoi(q.Get("offset"))
+	list, err := listRecordings(callerOf(r), listQuery{from, to, chID, q.Get("participant"), clampLimit(q.Get("limit"), 50, 200), max(0, offset)})
 	if err != nil {
 		logger.Error("api: list recordings: %v", err)
 		apiError(w, http.StatusInternalServerError, "internal error")

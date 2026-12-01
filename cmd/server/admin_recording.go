@@ -37,13 +37,20 @@ func openPolicy() {
 		applyDefault(&defaults, "transcript_retention_days", strconv.Itoa(days))
 	}
 	// A server with recordings from before ADR-0002 confirms its first
-	// retention pass: it may delete audio kept so far.
-	var n int
-	database.DB.QueryRow(`SELECT COUNT(*) FROM recordings`).Scan(&n)
-	defaults.RetentionArmed = n == 0
+	// retention pass: it may delete audio kept so far. Decided once, at the
+	// first start of 0.9, and kept: a fresh server stays armed after its
+	// first recordings.
+	if _, inConfig := cfg.Recording.Settings["retention_armed"]; !inConfig {
+		var n int
+		database.DB.QueryRow(`SELECT COUNT(*) FROM recordings`).Scan(&n)
+		defaults.RetentionArmed = n == 0
+	}
 	store, err := settings.Open(database.DB, defaults, cfg.Recording.Locked)
 	if err != nil {
 		logger.Fatal("settings:", err)
+	}
+	if err := store.Persist("retention_armed", 0); err != nil {
+		logger.Error("settings: %v", err)
 	}
 	policyStore = store
 }

@@ -161,8 +161,47 @@ func EndMeeting(channelID int64) error {
 	if n, _ := res.RowsAffected(); n == 0 {
 		return ErrMeetingNotFound
 	}
-	_, err = database.DB.Exec(`DELETE FROM guest_sessions WHERE channel_id = ?`, channelID)
+	if _, err = database.DB.Exec(`DELETE FROM guest_sessions WHERE channel_id = ?`, channelID); err != nil {
+		return err
+	}
+	_, err = database.DB.Exec(`DELETE FROM guest_invites WHERE channel_id = ?`, channelID)
 	return err
+}
+
+// GuestSessionTokens lists the guest sessions of a channel.
+func GuestSessionTokens(channelID int64) []string {
+	rows, err := database.DB.Query(`SELECT token FROM guest_sessions WHERE channel_id = ?`, channelID)
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var t string
+		if rows.Scan(&t) == nil {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// ExpiredOpenMeetings lists meetings whose link expired but that were not
+// ended.
+func ExpiredOpenMeetings() []int64 {
+	rows, err := database.DB.Query(`SELECT id FROM channels WHERE meeting_token != '' AND meeting_closed_at = 0 AND meeting_expires_at < ?`,
+		time.Now().Unix())
+	if err != nil {
+		return nil
+	}
+	defer rows.Close()
+	var out []int64
+	for rows.Next() {
+		var id int64
+		if rows.Scan(&id) == nil {
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // DeleteGuestSession ends one guest's session (kicked out of a meeting).

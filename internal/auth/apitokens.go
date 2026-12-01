@@ -8,6 +8,7 @@ import (
 	"errors"
 	"math/big"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -60,8 +61,13 @@ func newSecret() (string, error) {
 	return b.String(), nil
 }
 
+// createMu makes counting the live tokens and adding one a single step.
+var createMu sync.Mutex
+
 // CreateAPIToken issues a token valid for days and returns its secret.
 func CreateAPIToken(userID int64, label string, days int) (string, error) {
+	createMu.Lock()
+	defer createMu.Unlock()
 	label = strings.Join(strings.Fields(label), " ")
 	for utf8.RuneCountInString(label) > 60 {
 		_, size := utf8.DecodeLastRuneInString(label)

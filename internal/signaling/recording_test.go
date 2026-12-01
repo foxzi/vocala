@@ -185,3 +185,30 @@ func TestLeavingOnPurposeStopsAtOnce(t *testing.T) {
 		t.Fatal("recording still running after the last participant left on purpose")
 	}
 }
+
+// A new link or closing the meeting ends the sessions of guests who are
+// not in the call; a guest outside can be removed too.
+func TestMeetingRevokesAbsentGuests(t *testing.T) {
+	withRecorder(t)
+	database.DB.Exec(`INSERT INTO users (id, username, password_hash, is_active) VALUES (1, 'alice', '-', 1)`)
+	ch, err := channel.CreateMeeting("standup", 1, 7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inside, _, _ := channel.MeetingGuestSession(ch.MeetingToken, "in")
+	left, _, _ := channel.MeetingGuestSession(ch.MeetingToken, "out")
+	channel.Join(ch.ID, guestIDFromToken(inside), "in (guest)")
+	t.Cleanup(func() { channel.Leave(guestIDFromToken(inside)) })
+	channel.RotateMeetingToken(ch.ID)
+	RevokeAbsentMeetingGuests(ch.ID)
+	if _, err := channel.ValidateGuestSession(left); err == nil {
+		t.Error("the absent guest's session survived a new link")
+	}
+	if _, err := channel.ValidateGuestSession(inside); err != nil {
+		t.Errorf("the guest in the call lost the session: %v", err)
+	}
+	KickFromMeeting(ch.ID, guestIDFromToken(inside))
+	if _, err := channel.ValidateGuestSession(inside); err == nil {
+		t.Error("a removed guest keeps the session")
+	}
+}

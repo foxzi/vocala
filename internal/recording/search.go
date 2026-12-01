@@ -84,8 +84,8 @@ func (m *Manager) Search(userID int64, query string, from, to int64, limit, offs
 	if len([]rune(query)) < 3 {
 		return nil, ErrQuery
 	}
-	if len(query) > 200 {
-		query = query[:200]
+	if r := []rune(query); len(r) > 200 {
+		query = string(r[:200])
 	}
 	// A quoted FTS5 string: the user's text is matched as is, none of the
 	// query syntax (AND, NEAR, *, column filters) gets through.
@@ -106,7 +106,7 @@ func (m *Manager) Search(userID int64, query string, from, to int64, limit, offs
 		JOIN transcript_lines l ON l.id = f.rowid
 		JOIN recordings r ON r.id = l.recording_id
 		LEFT JOIN channels c ON c.id = r.channel_id
-		WHERE `+where+` ORDER BY r.started_at_ms DESC, l.at_ms LIMIT ? OFFSET ?`,
+		WHERE `+where+` ORDER BY r.started_at_ms DESC, r.id DESC, l.at_ms, l.id LIMIT ? OFFSET ?`,
 		append(args, limit, offset)...)
 	if err != nil {
 		return nil, err
@@ -124,7 +124,7 @@ func (m *Manager) Search(userID int64, query string, from, to int64, limit, offs
 }
 
 // transcriptLine is "[01:02:03] Name: text" as Render writes it.
-var transcriptLine = regexp.MustCompile(`^\[(\d+):(\d{2}):(\d{2})\] ([^:]+): (.*)$`)
+var transcriptLine = regexp.MustCompile(`^\[(\d+):(\d{2}):(\d{2})\] (.+?): (.*)$`)
 
 // BackfillTranscriptLines fills the lines of transcripts made before they
 // were stored (0.8), a few recordings at a time; a restart continues where
@@ -141,11 +141,14 @@ func (m *Manager) BackfillTranscriptLines(ctx context.Context) {
 			return
 		}
 		for _, id := range ids {
-			lines, err := m.parseTranscript(ctx, id)
-			if err == nil && len(lines) == 0 {
+			lines, unparsed, err := m.parseTranscript(ctx, id)
+			if err == nil && len(lines) == 0 && unparsed == 0 {
 				// Nothing was recognized: one empty marker line keeps the
 				// recording from being picked again.
 				lines = []TranscriptLine{{Speaker: "", Text: ""}}
+			}
+			if err == nil && unparsed > 0 {
+				logger.Warn("recording: backfill of %d: %d lines not understood", id, unparsed)
 			}
 			if err == nil {
 				err = m.StoreTranscriptLines(id, lines)
@@ -163,29 +166,47 @@ func (m *Manager) BackfillTranscriptLines(ctx context.Context) {
 	}
 }
 
-func (m *Manager) parseTranscript(ctx context.Context, id int64) ([]TranscriptLine, error) {
+// parseTranscript reads the lines of a transcript.md. A name may hold ": "
+// itself (a guest picks it), so the recording's own speaker names are
+// tried first, longest first; the regular expression is the fallback.
+func (m *Manager) parseTranscript(ctx context.Context, id int64) (lines []TranscriptLine, unparsed int, err error) {
+	names, err := scanColumn[string](m.db, `SELECT DISTINCT display_name FROM recording_segments WHERE recording_id = ? ORDER BY length(display_name) DESC`, id)
+	if err != nil {
+		return nil, 0, err
+	}
 	rc, err := m.OpenTranscript(ctx, id)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rc.Close()
-	var out []TranscriptLine
 	sc := bufio.NewScanner(rc)
 	sc.Buffer(make([]byte, 64*1024), 1024*1024)
 	for sc.Scan() {
-		mt := transcriptLine.FindStringSubmatch(sc.Text())
+		line := sc.Text()
+		mt := transcriptLine.FindStringSubmatch(line)
 		if mt == nil {
+			if strings.HasPrefix(line, "[") {
+				unparsed++
+			}
 			continue
+		}
+		speaker, text := mt[4], mt[5]
+		rest := line[strings.Index(line, "] ")+2:]
+		for _, n := range names {
+			if strings.HasPrefix(rest, n+": ") {
+				speaker, text = n, strings.TrimPrefix(rest, n+": ")
+				break
+			}
 		}
 		h, _ := strconv.Atoi(mt[1])
 		mi, _ := strconv.Atoi(mt[2])
 		se, _ := strconv.Atoi(mt[3])
-		out = append(out, TranscriptLine{
+		lines = append(lines, TranscriptLine{
 			AtMs:    int64((h*3600 + mi*60 + se) * 1000),
-			Speaker: mt[4],
-			Guest:   IsGuestName(mt[4]),
-			Text:    mt[5],
+			Speaker: speaker,
+			Guest:   IsGuestName(speaker),
+			Text:    text,
 		})
 	}
-	return out, sc.Err()
+	return lines, unparsed, sc.Err()
 }

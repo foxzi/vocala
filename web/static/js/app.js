@@ -764,7 +764,7 @@ function joinChannel(channelID, channelName, opts) {
                 <div class="ml-auto flex items-center gap-2">
                     ${typeof meetingButtonHTML === 'function' ? meetingButtonHTML(channelID) : ''}
                     ${recordingsButtonHTML(channelID)}
-                    ${window.VOCALA_GUEST_CHANNEL ? '' : `<button onclick="createGuestLink(${channelID})" class="px-3 py-1.5 bg-vc-channel hover:bg-vc-hover text-vc-muted hover:text-vc-text text-xs md:text-sm rounded-lg transition flex-shrink-0 border border-vc-border" title="Generate guest invite link">
+                    ${window.VOCALA_GUEST_CHANNEL || (typeof meetingChannels !== 'undefined' && meetingChannels.has(Number(channelID))) ? '' : `<button onclick="createGuestLink(${channelID})" class="px-3 py-1.5 bg-vc-channel hover:bg-vc-hover text-vc-muted hover:text-vc-text text-xs md:text-sm rounded-lg transition flex-shrink-0 border border-vc-border" title="Generate guest invite link">
                         Guest Link
                     </button>`}
                 </div>

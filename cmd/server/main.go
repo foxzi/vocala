@@ -643,6 +643,7 @@ func main() {
 
 	go func() {
 		for {
+			signaling.EndExpiredMeetings()
 			if n, err := channel.CleanupEphemeralOlderThan(time.Hour); err != nil {
 				logger.Error("ephemeral cleanup error: %v", err)
 			} else if n > 0 {
@@ -1617,6 +1618,10 @@ func handleGuest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Channel not found", http.StatusNotFound)
 		return
 	}
+	if ch.IsMeeting() { // only the meeting's own link, with its controls
+		http.Error(w, "Invalid or expired guest link", http.StatusBadRequest)
+		return
+	}
 
 	if r.Method == http.MethodGet {
 		csrfToken := setCSRFCookie(w, r)
@@ -1650,7 +1655,7 @@ func handleGuest(w http.ResponseWriter, r *http.Request) {
 			"ChannelName": ch.Name,
 			"ChannelID":   ch.ID,
 			"CSRFToken":   csrfToken,
-			"Error":       "Name must be 1-30 characters, on one line",
+			"Error":       "Name must be 1-30 characters, on one line, without a colon",
 		})
 		return
 	}
@@ -1745,6 +1750,13 @@ func handleCreateGuestInvite(w http.ResponseWriter, r *http.Request) {
 	// Verify user has access to this channel
 	if !channel.CanJoin(chID, user.ID, user.IsAdmin) {
 		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	// A meeting has its own link, with the organizer's controls; a plain
+	// guest link would bypass them (closed to newcomers, a new link, guests
+	// turned off).
+	if ch, err := channel.GetByID(chID); err == nil && ch.IsMeeting() {
+		http.Error(w, "use the meeting's link", http.StatusBadRequest)
 		return
 	}
 

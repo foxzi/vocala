@@ -84,9 +84,9 @@ func (m *Manager) RunMixer(ctx context.Context) {
 				return
 			}
 			logger.Warn("recording: mix %d failed: %v", id, err)
-			if _, dbErr := m.db.Exec(`UPDATE recordings SET mix_attempts = mix_attempts + 1,
+			if _, dbErr := m.db.Exec(`UPDATE recordings SET mix_attempts = mix_attempts + 1, mix_retry_at_ms = ?,
 				mix_status = CASE WHEN mix_attempts + 1 >= ? THEN ? ELSE mix_status END WHERE id = ?`,
-				mixAttempts, MixFailed, id); dbErr != nil {
+				time.Now().Add(mixRetry).UnixMilli(), mixAttempts, MixFailed, id); dbErr != nil {
 				logger.Error("recording: mix %d: %v", id, dbErr)
 			}
 			continue
@@ -102,9 +102,11 @@ func (m *Manager) nextMix() (int64, bool, error) {
 		return 0, false, nil
 	}
 	var id int64
-	// mix_status is a literal: it is the partial index's condition.
+	// mix_status is a literal: it is the partial index's condition. A failed
+	// attempt waits mixRetry (mix_retry_at_ms) before the next.
 	err := m.db.QueryRow(`SELECT id FROM recordings WHERE mix_status = 'pending' AND status = ? AND mix_attempts < ?
-		ORDER BY mix_attempts, id LIMIT 1`, StatusReady, mixAttempts).Scan(&id)
+		AND mix_retry_at_ms <= ? AND audio_deleted_at_ms = 0
+		ORDER BY mix_attempts, id LIMIT 1`, StatusReady, mixAttempts, time.Now().UnixMilli()).Scan(&id)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return 0, false, nil
@@ -137,26 +139,47 @@ func (m *Manager) mix(ctx context.Context, id int64) error {
 	}
 	defer os.RemoveAll(dir)
 
-	args := []string{"-nostdin", "-v", "error", "-y", "-threads", "1", "-protocol_whitelist", "file"}
+	// One thread for the filter graph and the encoder: a small server keeps
+	// its CPU for the calls.
+	args := []string{"-nostdin", "-v", "error", "-y", "-filter_complex_threads", "1"}
 	var filter strings.Builder
-	for i, s := range segs {
+	inputs, skipped := 0, 0
+	for _, s := range segs {
 		path := filepath.Join(dir, fmt.Sprintf("%d.%s", s.ID, s.Format))
 		if err := m.download(ctx, s, path); err != nil {
 			return fmt.Errorf("segment %d: %w", s.ID, err)
 		}
-		args = append(args, "-i", path)
+		format := demuxer(s.Format)
+		// A WebSocket track holds whatever bytes a client sent: one that is
+		// not audio is left out, not allowed to sink the whole mix.
+		if !m.isAudio(ctx, format, path) {
+			skipped++
+			continue
+		}
+		// The container is fixed, not guessed: a client cannot pass a
+		// playlist that reads other files; the whitelist applies per input.
+		args = append(args, "-protocol_whitelist", "file", "-f", format, "-i", path)
 		delay := max(0, s.StartedAt-r.StartedAt)
-		fmt.Fprintf(&filter, "[%d:a]aformat=sample_rates=48000:channel_layouts=mono,adelay=%d[a%d];", i, delay, i)
+		fmt.Fprintf(&filter, "[%d:a]aformat=sample_rates=48000:channel_layouts=mono,adelay=%d[a%d];", inputs, delay, inputs)
+		inputs++
 	}
-	for i := range segs {
+	if skipped > 0 {
+		logger.Warn("recording: mix %d: %d tracks are not readable audio, left out", id, skipped)
+		m.MarkIncomplete(id, "mix_skipped")
+	}
+	if inputs == 0 {
+		_, err := m.db.Exec(`UPDATE recordings SET mix_status = ?, mix_attempts = ? WHERE id = ?`, MixFailed, mixAttempts, id)
+		return err
+	}
+	for i := 0; i < inputs; i++ {
 		fmt.Fprintf(&filter, "[a%d]", i)
 	}
 	// normalize=0: amix would otherwise quieten every voice by the number
 	// of tracks; the limiter keeps overlapping speech from clipping.
-	fmt.Fprintf(&filter, "amix=inputs=%d:normalize=0:dropout_transition=0,alimiter=limit=0.95[out]", len(segs))
+	fmt.Fprintf(&filter, "amix=inputs=%d:normalize=0:dropout_transition=0,alimiter=limit=0.95[out]", inputs)
 	out := filepath.Join(dir, "mix.ogg")
 	args = append(args, "-filter_complex", filter.String(), "-map", "[out]",
-		"-c:a", "libopus", "-b:a", "32k", "-ac", "1", "-ar", "48000", out)
+		"-threads", "1", "-c:a", "libopus", "-b:a", "32k", "-ac", "1", "-ar", "48000", out)
 
 	length := time.Duration(max(0, r.EndedAt-r.StartedAt)) * time.Millisecond
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute+2*length)
@@ -176,20 +199,72 @@ func (m *Manager) mix(ctx context.Context, id int64) error {
 		return fmt.Errorf("ffmpeg: %v: %s", err, msg)
 	}
 
+	// Under the retention lock: the recording may have been deleted, or its
+	// audio removed, while ffmpeg ran — then the mix must not appear.
+	m.maintenance.Lock()
+	defer m.maintenance.Unlock()
+	var audioDeleted int64
+	if err := m.db.QueryRow(`SELECT audio_deleted_at_ms FROM recordings WHERE id = ?`, id).Scan(&audioDeleted); err != nil || audioDeleted > 0 {
+		if errors.Is(err, sql.ErrNoRows) || audioDeleted > 0 {
+			return nil
+		}
+		return err
+	}
 	key := mixKey(id)
 	upCtx, upCancel := context.WithTimeout(ctx, storageTimeout)
 	defer upCancel()
 	if err := m.blobs.PutFile(upCtx, key, out); err != nil {
 		return err
 	}
-	res, err := m.db.Exec(`UPDATE recordings SET mix_status = ?, mix_key = ? WHERE id = ?`, MixReady, key, id)
+	_, err = m.db.Exec(`UPDATE recordings SET mix_status = ?, mix_key = ? WHERE id = ?`, MixReady, key, id)
+	return err
+}
+
+// demuxer is ffmpeg's name of a segment's container.
+func demuxer(format string) string {
+	switch format {
+	case formatWebM:
+		return "matroska"
+	case formatMP4:
+		return "mov"
+	}
+	return "ogg"
+}
+
+// isAudio asks ffprobe whether the file has an audio stream; without
+// ffprobe every file counts (ffmpeg then fails on a bad one).
+func (m *Manager) isAudio(ctx context.Context, format, path string) bool {
+	probe := filepath.Join(filepath.Dir(m.ffmpeg), "ffprobe")
+	if _, err := os.Stat(probe); err != nil {
+		if probe, err = exec.LookPath("ffprobe"); err != nil {
+			return true
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, probe, "-v", "error", "-protocol_whitelist", "file", "-f", format,
+		"-show_entries", "stream=codec_type", "-of", "csv=p=0", path).Output()
+	return err == nil && strings.Contains(string(out), "audio")
+}
+
+// QueueUnmixed queues the stored recordings that were never mixed — made
+// before mixing existed, or while it was off — so their audio outlives the
+// participant tracks.
+func (m *Manager) QueueUnmixed() {
+	if !m.Mixing() {
+		return
+	}
+	res, err := m.db.Exec(`UPDATE recordings SET mix_status = ?, mix_attempts = 0 WHERE status = ? AND mix_status = ?
+		AND audio_deleted_at_ms = 0
+		AND EXISTS (SELECT 1 FROM recording_segments s WHERE s.recording_id = recordings.id AND s.stored = 1 AND s.audio_deleted = 0)`,
+		MixPending, StatusReady, MixNone)
 	if err != nil {
-		return err
+		logger.Error("recording: queue unmixed: %v", err)
+		return
 	}
-	if n, _ := res.RowsAffected(); n == 0 {
-		return m.blobs.Delete(upCtx, key) // deleted meanwhile
+	if n, _ := res.RowsAffected(); n > 0 {
+		logger.Info("recording: %d earlier recordings queued for mixing", n)
 	}
-	return nil
 }
 
 func (m *Manager) download(ctx context.Context, s Segment, path string) error {
@@ -212,8 +287,9 @@ func (m *Manager) download(ctx context.Context, s Segment, path string) error {
 // OpenMix returns the recording's mixed file.
 func (m *Manager) OpenMix(ctx context.Context, recordingID int64) (io.ReadCloser, error) {
 	var key, status string
-	err := m.db.QueryRow(`SELECT mix_key, mix_status FROM recordings WHERE id = ?`, recordingID).Scan(&key, &status)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && (status != MixReady || key == "")) {
+	var audioDeleted int64
+	err := m.db.QueryRow(`SELECT mix_key, mix_status, audio_deleted_at_ms FROM recordings WHERE id = ?`, recordingID).Scan(&key, &status, &audioDeleted)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && (status != MixReady || key == "" || audioDeleted > 0)) {
 		return nil, ErrNotFound
 	}
 	if err != nil {

@@ -104,9 +104,9 @@
 
 | Запрос | Ответ |
 |---|---|
-| `GET /recordings?from=&to=&channel=&participant=&limit=&cursor=` | id, канал (снимок названия, тип), начало, длительность, участники, статус расшифровки, `incomplete` |
+| `GET /recordings?from=&to=&channel=&participant=&limit=&offset=` | id, канал (снимок названия, тип), начало, длительность, участники, статус расшифровки, `incomplete` |
 | `GET /recordings/{id}/transcript` | `text/markdown`; `?format=json` — реплики `{at_ms, speaker, guest, text}` |
-| `GET /search?q=&from=&to=&limit=&cursor=` | реплики с id записи, временем, говорящим и фрагментом; новые сверху |
+| `GET /search?q=&from=&to=&limit=&offset=` | реплики с id записи, временем, говорящим и фрагментом; новые сверху |
 
 **Поиск:**
 - Реплики — первичные данные: `transcript_lines (recording_id, at_ms, speaker, guest, text)`; `transcript.md` собирается из них.

@@ -252,3 +252,48 @@ func TestMixWithFFmpeg(t *testing.T) {
 		t.Fatalf("mix starts with %q, want an Ogg file", head)
 	}
 }
+
+// A WebSocket track of garbage bytes is left out; the others are mixed.
+func TestMixSkipsUnreadableTrack(t *testing.T) {
+	path, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg is not installed")
+	}
+	m := policyFixture(t, keepAll())
+	m.SetFFmpeg(path)
+	if _, err := m.Start(1, 1, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	talk(t, m, 1, 1, "alice", "a", 0, 100)
+	m.MediaStreamStarted(1, "ws-5", "webm")
+	m.MediaChunk(1, 5, "phone", "ws-5", []byte("#EXTM3U\n/etc/passwd\n"))
+	time.Sleep(50 * time.Millisecond)
+	list := stopAndList(t, m, 1)
+	if err := m.mix(context.Background(), list[0].ID); err != nil {
+		t.Fatalf("mix with a bad track: %v", err)
+	}
+	r, _ := m.Get(list[0].ID)
+	if r.MixStatus != MixReady || len(r.Incomplete) == 0 {
+		t.Fatalf("mix %q, incomplete %v; want ready with mix_skipped", r.MixStatus, r.Incomplete)
+	}
+}
+
+// failingDelete is storage that cannot delete (an outage).
+type failingDelete struct{ storage.Blobs }
+
+func (failingDelete) Delete(context.Context, string) error { return errors.New("connection refused") }
+
+// A track that could not be deleted keeps the recording in retention.
+func TestRetentionFailureKeepsRecordingForNextPass(t *testing.T) {
+	p := keepAll()
+	p.AudioRetentionDays = 7
+	m := policyFixture(t, p)
+	old := finished(t, m, 8*24*time.Hour, TranscriptReady, MixNone)
+	m.blobs = failingDelete{m.blobs}
+	if _, err := m.Retain(p, time.Now(), false); err != nil {
+		t.Fatal(err)
+	}
+	if r, _ := m.Get(old.ID); r.AudioDeleted || r.Segments[0].AudioDeleted {
+		t.Fatalf("marked as deleted although the delete failed: %+v", r)
+	}
+}

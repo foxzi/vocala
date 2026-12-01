@@ -149,7 +149,7 @@ func accessArgs(userID int64) []any {
 // ListAccessible returns, newest first, the recordings the user may see as
 // a non-admin, started in [from, to) (0: no bound), optionally only one
 // channel's or only those with a participant of the given name.
-func (m *Manager) ListAccessible(userID, from, to, channelID int64, participant string, limit int) ([]Recording, error) {
+func (m *Manager) ListAccessible(userID, from, to, channelID int64, participant string, limit, offset int) ([]Recording, error) {
 	where := `WHERE ` + accessSQL
 	args := accessArgs(userID)
 	if from > 0 {
@@ -168,7 +168,13 @@ func (m *Manager) ListAccessible(userID, from, to, channelID int64, participant 
 		where += ` AND EXISTS (SELECT 1 FROM recording_segments s WHERE s.recording_id = r.id AND s.display_name = ?)`
 		args = append(args, participant)
 	}
-	return m.list(where, append(args, limit)...)
+	// The id breaks ties of the same start, so pages do not overlap.
+	return m.listPage(where, limit, offset, args...)
+}
+
+func (m *Manager) listPage(where string, limit, offset int, args ...any) ([]Recording, error) {
+	return m.listQuery(`SELECT `+recordingColumns+` `+where+` ORDER BY r.started_at_ms DESC, r.id DESC LIMIT ? OFFSET ?`,
+		append(args, limit, offset)...)
 }
 
 // CanAccess reports whether the user may see the recording as a non-admin.
@@ -183,7 +189,11 @@ func (m *Manager) CanAccess(recordingID, userID int64) (bool, error) {
 }
 
 func (m *Manager) list(where string, args ...any) ([]Recording, error) {
-	rows, err := m.db.Query(`SELECT `+recordingColumns+` `+where+` ORDER BY r.started_at_ms DESC LIMIT ?`, args...)
+	return m.listQuery(`SELECT `+recordingColumns+` `+where+` ORDER BY r.started_at_ms DESC LIMIT ?`, args...)
+}
+
+func (m *Manager) listQuery(query string, args ...any) ([]Recording, error) {
+	rows, err := m.db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}

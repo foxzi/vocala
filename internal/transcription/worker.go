@@ -245,9 +245,6 @@ func (w *Worker) process(ctx context.Context, id int64) error {
 	}
 
 	merged := Merge(lines)
-	if err := w.rec.StoreTranscriptLines(id, StoredLines(merged)); err != nil {
-		return err
-	}
 	path := filepath.Join(w.tmpDir, fmt.Sprintf("%d.md", id))
 	if err := os.WriteFile(path, []byte(Render(r, merged, skipped)), 0o640); err != nil {
 		return err
@@ -255,6 +252,11 @@ func (w *Worker) process(ctx context.Context, id int64) error {
 	if err := w.rec.StoreTranscript(ctx, id, path); err != nil {
 		os.Remove(path)
 		return fmt.Errorf("%w: store transcript: %v", errStorage, err)
+	}
+	// After the transcript is stored: search must not find text of a
+	// recording whose transcript is not there.
+	if err := w.rec.StoreTranscriptLines(id, StoredLines(merged)); err != nil {
+		return err
 	}
 	if w.onReady != nil {
 		w.onReady(r)

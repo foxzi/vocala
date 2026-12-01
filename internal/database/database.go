@@ -174,6 +174,7 @@ func migrate() {
 		`ALTER TABLE recordings ADD COLUMN mix_key TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE recordings ADD COLUMN mix_status TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE recordings ADD COLUMN mix_attempts INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE recordings ADD COLUMN mix_retry_at_ms INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE recordings ADD COLUMN audio_deleted_at_ms INTEGER NOT NULL DEFAULT 0`,
 		`ALTER TABLE recordings ADD COLUMN incomplete_reasons TEXT NOT NULL DEFAULT ''`,
 		`ALTER TABLE recording_segments ADD COLUMN audio_deleted INTEGER NOT NULL DEFAULT 0`,
@@ -187,6 +188,7 @@ func migrate() {
 		`CREATE INDEX IF NOT EXISTS idx_recording_attendees_user ON recording_attendees(user_id)`,
 		// Lists are newest first with a LIMIT: walking this index stops early.
 		`CREATE INDEX IF NOT EXISTS idx_recordings_started ON recordings(started_at_ms)`,
+		`CREATE INDEX IF NOT EXISTS idx_recording_segments_recording_user ON recording_segments(recording_id, user_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_recordings_mix_queue ON recordings(mix_attempts, id) WHERE mix_status = 'pending'`,
 		// Meetings by link (ADR-0002 §7).
 		`ALTER TABLE channels ADD COLUMN meeting_title TEXT NOT NULL DEFAULT ''`,
@@ -235,6 +237,8 @@ var SearchAvailable bool
 // "зеркал" must find "зеркалом" (ADR-0002 §8). The index holds a copy of
 // the text, kept in step by triggers.
 func migrateSearch() error {
+	var existed int
+	DB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name = 'transcript_fts'`).Scan(&existed)
 	for _, q := range []string{
 		`CREATE VIRTUAL TABLE IF NOT EXISTS transcript_fts USING fts5(text, content='transcript_lines', content_rowid='id', tokenize='trigram')`,
 		`CREATE TRIGGER IF NOT EXISTS transcript_lines_ai AFTER INSERT ON transcript_lines BEGIN
@@ -245,6 +249,12 @@ func migrateSearch() error {
 		END`,
 	} {
 		if _, err := DB.Exec(q); err != nil {
+			return err
+		}
+	}
+	if existed == 0 {
+		// Lines stored by a build without full-text search are indexed now.
+		if _, err := DB.Exec(`INSERT INTO transcript_fts(transcript_fts) VALUES ('rebuild')`); err != nil {
 			return err
 		}
 	}

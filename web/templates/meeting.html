@@ -35,11 +35,19 @@
         </div>
         {{end}}
 
+        {{if .SignedIn}}
+        <form method="POST" action="/m/{{.Token}}">
+            <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+            <input type="hidden" name="action" value="join">
+            <button class="w-full py-2.5 bg-vc-accent hover:bg-vc-accent/80 text-white font-medium rounded-lg transition">Join as {{.SignedIn}}</button>
+        </form>
+        {{else}}
         <a href="/login?next={{.Next}}" class="block w-full py-2.5 mb-4 text-center bg-vc-accent hover:bg-vc-accent/80 text-white font-medium rounded-lg transition">
             Sign in and join
         </a>
+        {{end}}
 
-        {{if .GuestsAllowed}}
+        {{if and .GuestsAllowed (not .SignedIn)}}
         <div class="flex items-center gap-3 my-4 text-xs text-vc-muted"><div class="flex-1 h-px bg-vc-border"></div>or<div class="flex-1 h-px bg-vc-border"></div></div>
         <form method="POST" action="/m/{{.Token}}" class="space-y-3">
             <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">

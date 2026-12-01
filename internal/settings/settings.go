@@ -418,6 +418,20 @@ func (s *Store) Log(limit int) ([]LogEntry, error) {
 	return out, rows.Err()
 }
 
+// Persist saves the key's current value even if it equals the default, so
+// a decision made at first start (RetentionArmed) outlives restarts.
+func (s *Store) Persist(key string, userID int64) error {
+	f, ok := lookup(key)
+	if !ok {
+		return fmt.Errorf("settings: unknown key %q", key)
+	}
+	p := s.Get()
+	raw, _ := json.Marshal(f.get(&p))
+	_, err := s.db.Exec(`INSERT INTO settings (key, value, updated_at_ms, updated_by) VALUES (?, ?, ?, ?)
+		ON CONFLICT(key) DO NOTHING`, key, string(raw), time.Now().UnixMilli(), userID)
+	return err
+}
+
 // HasSaved reports whether the admin ever saved the key.
 func (s *Store) HasSaved(key string) (bool, error) {
 	var one int

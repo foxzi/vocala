@@ -182,19 +182,38 @@ func noteAttendees(channelID int64) {
 	recorder.AddAttendees(channelID, ids)
 }
 
+// autoRecordMu makes "start unless already recording" one step when
+// several people join at once; autoRecordOff holds channels where someone
+// stopped the automatic recording — it does not come back until the call
+// empties.
+var (
+	autoRecordMu  sync.Mutex
+	autoRecordOff = map[int64]bool{}
+)
+
+// callEmptied forgets a stopped automatic recording: the next call starts
+// one again.
+func callEmptied(channelID int64) {
+	autoRecordMu.Lock()
+	delete(autoRecordOff, channelID)
+	autoRecordMu.Unlock()
+}
+
 // joinedCall runs after a participant joined a channel's call: they are
-// present at a running recording, and the first one in starts the
-// recording when the policy of the channel's kind says so.
+// present at a running recording, and the call is recorded automatically
+// when the policy of the channel's kind says so.
 func joinedCall(c *Client, channelID int64) {
 	if recorder == nil {
 		return
 	}
+	autoRecordMu.Lock()
+	defer autoRecordMu.Unlock()
 	if recorder.State(channelID).Active {
 		recorder.AddAttendees(channelID, []int64{c.UserID})
 		return
 	}
 	ch, err := channel.GetByID(channelID)
-	if err != nil || len(channel.GetUsers(channelID)) != 1 {
+	if err != nil || autoRecordOff[channelID] {
 		return
 	}
 	kp := policy().Record[ch.Kind()]
@@ -204,7 +223,15 @@ func joinedCall(c *Client, channelID int64) {
 	if _, err := recorder.Start(channelID, 0, autoStarter); err == nil {
 		logger.Info("signaling: channel %d recorded automatically", channelID)
 		noteAttendees(channelID)
-	} else if !errors.Is(err, recording.ErrAlreadyRecording) && !errors.Is(err, recording.ErrTooSoon) {
+	} else if errors.Is(err, recording.ErrTooSoon) {
+		// The call emptied and filled again within the start cooldown: try
+		// once more when it passes.
+		time.AfterFunc(3*time.Second, func() {
+			if len(channel.GetUsers(channelID)) > 0 {
+				joinedCall(c, channelID)
+			}
+		})
+	} else if !errors.Is(err, recording.ErrAlreadyRecording) {
 		logger.Error("signaling: auto-record channel %d: %v", channelID, err)
 	}
 }
@@ -254,6 +281,9 @@ func handleRecordingStop(c *Client) {
 		sendRecordingError(c, "recording_forbidden", why)
 		return
 	}
+	autoRecordMu.Lock()
+	autoRecordOff[chID] = true // stopped on purpose: no automatic restart in this call
+	autoRecordMu.Unlock()
 	if err := recorder.Stop(chID); err != nil && !errors.Is(err, recording.ErrNotRecording) {
 		logger.Error("signaling: stop recording in channel %d: %v", chID, err)
 	}
@@ -268,7 +298,11 @@ var emptyGrace = 60 * time.Second
 // button, another channel): if nobody is left, the recording stops now
 // instead of after emptyGrace (ADR-0002 §10).
 func leftCall(channelID int64) {
-	if recorder == nil || len(channel.GetUsers(channelID)) > 0 || !recorder.State(channelID).Active {
+	if recorder == nil || len(channel.GetUsers(channelID)) > 0 {
+		return
+	}
+	callEmptied(channelID)
+	if !recorder.State(channelID).Active {
 		return
 	}
 	emptyTimersMu.Lock()
@@ -331,6 +365,7 @@ func stopIfStillEmpty(channelID int64, w *emptyWait) {
 	if len(channel.GetUsers(channelID)) > 0 {
 		return
 	}
+	callEmptied(channelID)
 	if err := rec.Stop(channelID); err == nil {
 		logger.Info("signaling: channel %d stayed empty, recording stopped", channelID)
 	} else if !errors.Is(err, recording.ErrNotRecording) {

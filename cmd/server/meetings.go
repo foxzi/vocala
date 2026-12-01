@@ -20,12 +20,13 @@ import (
 // that lets signed-in people in under their name and guests under the name
 // they give, until the link expires or the meeting is ended.
 
-// validGuestName: 1–30 characters, none of them a line break or another
-// control character (a name must not forge a line of a transcript).
+// validGuestName: 1–30 characters, no line breaks, control or invisible
+// format characters (bidi overrides), and no colon — a name must not forge
+// a "Name: text" line of a transcript.
 func validGuestName(name string) bool {
 	n := 0
 	for _, r := range name {
-		if unicode.IsControl(r) {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) || r == ':' {
 			return false
 		}
 		n++
@@ -123,9 +124,13 @@ func handleMeetingManage(w http.ResponseWriter, r *http.Request) {
 	var err error
 	switch action := r.FormValue("action"); action {
 	case "lock", "unlock":
-		err = channel.SetMeetingLocked(ch.ID, action == "lock")
+		if err = channel.SetMeetingLocked(ch.ID, action == "lock"); err == nil && action == "lock" {
+			signaling.RevokeAbsentMeetingGuests(ch.ID)
+		}
 	case "rotate":
-		_, err = channel.RotateMeetingToken(ch.ID)
+		if _, err = channel.RotateMeetingToken(ch.ID); err == nil {
+			signaling.RevokeAbsentMeetingGuests(ch.ID)
+		}
 	case "end":
 		if err = channel.EndMeeting(ch.ID); err == nil {
 			signaling.EndMeetingCall(ch.ID)
@@ -189,22 +194,19 @@ func handleMeetingLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// A signed-in user goes straight in, under their own name.
-	if user := auth.UserFromRequest(r); user != nil && user.IsActive && r.Method == http.MethodGet {
-		if _, err := channel.JoinMeeting(token, user.ID); errors.Is(err, channel.ErrMeetingLocked) {
-			render(http.StatusForbidden, map[string]any{"Error": "The organizer closed this meeting to new participants."})
-			return
-		} else if err != nil {
-			logger.Error("join meeting %d: %v", ch.ID, err)
-			http.Error(w, "internal server error", http.StatusInternalServerError)
-			return
-		}
-		http.Redirect(w, r, "/channels/"+url.PathEscape(ch.Name), http.StatusSeeOther)
-		return
+	// A signed-in user joins under their own name — after seeing the
+	// recording notice, by a POST: a link opened from elsewhere must not
+	// put anyone in a call by itself.
+	user := auth.UserFromRequest(r)
+	if user != nil && !user.IsActive {
+		user = nil
 	}
-
 	if r.Method == http.MethodGet {
-		render(http.StatusOK, map[string]any{"Next": "/m/" + token})
+		data := map[string]any{"Next": "/m/" + token}
+		if user != nil {
+			data["SignedIn"] = user.Username
+		}
+		render(http.StatusOK, data)
 		return
 	}
 	if r.Method != http.MethodPost {
@@ -216,13 +218,25 @@ func handleMeetingLink(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "invalid CSRF token", http.StatusForbidden)
 		return
 	}
+	if user != nil && r.FormValue("action") == "join" {
+		if _, err := channel.JoinMeeting(token, user.ID); errors.Is(err, channel.ErrMeetingLocked) {
+			render(http.StatusForbidden, map[string]any{"Error": "The organizer closed this meeting to new participants."})
+			return
+		} else if err != nil {
+			logger.Error("join meeting %d: %v", ch.ID, err)
+			http.Error(w, "internal server error", http.StatusInternalServerError)
+			return
+		}
+		http.Redirect(w, r, "/channels/"+url.PathEscape(ch.Name), http.StatusSeeOther)
+		return
+	}
 	if !p.MeetingGuests {
 		render(http.StatusForbidden, map[string]any{"Next": "/m/" + token, "Error": "Guests cannot join meetings on this server. Sign in."})
 		return
 	}
 	guestName := strings.TrimSpace(r.FormValue("guest_name"))
 	if !validGuestName(guestName) {
-		render(http.StatusBadRequest, map[string]any{"Next": "/m/" + token, "Error": "Name must be 1-30 characters, on one line"})
+		render(http.StatusBadRequest, map[string]any{"Next": "/m/" + token, "Error": "Name must be 1-30 characters, on one line, without a colon"})
 		return
 	}
 	session, _, err := channel.MeetingGuestSession(token, guestName)
