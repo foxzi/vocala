@@ -726,7 +726,8 @@ func main() {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if err := server.Shutdown(ctx); err != nil {
-		logger.Fatal("server shutdown error:", err)
+		// Not fatal: the recordings below must still be finished.
+		logger.Error("server shutdown error: %v", err)
 	}
 	if recorder != nil {
 		// Finish files of calls still being recorded.

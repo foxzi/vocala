@@ -141,14 +141,18 @@ func handleRecordingStart(c *Client) {
 		return
 	}
 	_, err := recorder.Start(chID, c.UserID, c.Username)
-	if errors.Is(err, recording.ErrAlreadyRecording) || errors.Is(err, recording.ErrTooSoon) {
+	if errors.Is(err, recording.ErrAlreadyRecording) || errors.Is(err, recording.ErrTooSoon) || errors.Is(err, recording.ErrClosing) {
 		// Show the caller the real state instead of their stale button.
 		GlobalHub.SendTo(c.UserID, recordingStateMessage(chID, recorder.State(chID)))
 		return
 	}
 	if err != nil {
 		logger.Error("signaling: start recording in channel %d: %v", chID, err)
+		return
 	}
+	// The caller may have left while the recording was being created; the
+	// leave saw no recording then and armed no stop.
+	stopWhenEmpty(chID)
 }
 
 func handleRecordingStop(c *Client) {
@@ -177,8 +181,12 @@ type emptyWait struct{ timer *time.Timer }
 // recording once the channel has stayed empty for emptyGrace.
 func channelUsersChanged(channelID int64) {
 	broadcastChannelUpdate(channelID)
-	// A recording cannot start in an empty channel, so only a running one
-	// needs the wait.
+	stopWhenEmpty(channelID)
+}
+
+// stopWhenEmpty arms the stop of the channel's recording if the channel is
+// empty.
+func stopWhenEmpty(channelID int64) {
 	if recorder == nil || len(channel.GetUsers(channelID)) > 0 || !recorder.State(channelID).Active {
 		return
 	}
