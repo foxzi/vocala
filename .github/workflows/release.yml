@@ -16,7 +16,9 @@ permissions:
 
 jobs:
   release:
-    runs-on: ubuntu-latest
+    # Not ubuntu-latest: on 26.04 the C compiler (CGO, SQLite) targets
+    # x86-64-v3, and the binary no longer starts on CPUs without AVX2.
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -60,6 +62,16 @@ jobs:
           CGO_ENABLED=1 GOARCH=amd64 go build \
             -ldflags "-X main.version=${{ steps.ver.outputs.version }}" \
             -o vocala ./cmd/server/
+
+      # The binary must run on any x86-64 server (some have no AVX2).
+      - name: CPU baseline check
+        if: steps.ver.outputs.skip != 'true'
+        run: |
+          readelf -n vocala | grep "ISA needed" || true
+          if readelf -n vocala | grep "ISA needed" | grep -q "x86-64-v[234]"; then
+            echo "::error::the binary requires a newer x86-64 level than baseline"
+            exit 1
+          fi
 
       - name: Install nfpm
         if: steps.ver.outputs.skip != 'true'
