@@ -1,6 +1,7 @@
 package signaling
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
@@ -524,8 +525,11 @@ func (c *Client) readPump() {
 		}
 
 		if !wsLimiter.Allow() {
-			if msgType == websocket.BinaryMessage && len(raw) > 0 && raw[0] == 0x01 {
-				// A recorded WebM stream cannot skip bytes.
+			// A recorded WebM stream cannot skip bytes, nor miss the
+			// announcement of a new stream: its chunks would be appended to
+			// the previous stream's file.
+			if msgType == websocket.BinaryMessage && len(raw) > 0 && raw[0] == 0x01 ||
+				msgType == websocket.TextMessage && bytes.Contains(raw, []byte(`"ws_media_stream"`)) {
 				mediaChunkLost(c)
 			}
 			continue // drop message silently

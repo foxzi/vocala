@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"time"
@@ -22,6 +23,12 @@ type Recording struct {
 	Status    string    `json:"status"`
 	Segments  []Segment `json:"segments"`
 
+	// ChannelName is empty and ChannelKind "deleted" once the channel is
+	// gone (group calls are removed an hour after they empty). Kinds:
+	// channel, dm, group, deleted.
+	ChannelName string `json:"channel_name"`
+	ChannelKind string `json:"channel_kind"`
+
 	// TranscriptStatus is "" (never transcribed), pending, running, ready
 	// or failed.
 	TranscriptStatus string `json:"transcript_status"`
@@ -38,21 +45,56 @@ type Segment struct {
 	key        string
 }
 
+// recordingColumns selects a Recording with its channel; scanRecording
+// reads them.
+const recordingColumns = `r.id, r.channel_id, r.started_by_name, r.started_at_ms, r.ended_at_ms, r.status, r.transcript_status,
+	COALESCE(c.name, ''), c.id IS NOT NULL, COALESCE(c.is_dm, 0), COALESCE(c.is_ephemeral, 0)
+	FROM recordings r LEFT JOIN channels c ON c.id = r.channel_id`
+
+type rowScanner interface{ Scan(dest ...any) error }
+
+func scanRecording(row rowScanner) (Recording, error) {
+	var r Recording
+	var exists, dm, ephemeral bool
+	if err := row.Scan(&r.ID, &r.ChannelID, &r.StartedBy, &r.StartedAt, &r.EndedAt, &r.Status, &r.TranscriptStatus,
+		&r.ChannelName, &exists, &dm, &ephemeral); err != nil {
+		return r, err
+	}
+	switch {
+	case !exists:
+		r.ChannelKind = "deleted"
+	case dm:
+		r.ChannelKind = "dm"
+	case ephemeral:
+		r.ChannelKind = "group"
+	default:
+		r.ChannelKind = "channel"
+	}
+	return r, nil
+}
+
 // List returns the channel's recordings, newest first, with the segments
 // that are already in storage.
 func (m *Manager) List(channelID int64, limit int) ([]Recording, error) {
-	rows, err := m.db.Query(
-		`SELECT id, channel_id, started_by_name, started_at_ms, ended_at_ms, status, transcript_status
-		 FROM recordings WHERE channel_id = ? ORDER BY started_at_ms DESC LIMIT ?`,
-		channelID, limit,
-	)
+	return m.list(`WHERE r.channel_id = ?`, channelID, limit)
+}
+
+// ListForUser returns the recordings the user took part in (has a track
+// in) or started, in any channel, including deleted ones.
+func (m *Manager) ListForUser(userID int64, limit int) ([]Recording, error) {
+	return m.list(`WHERE r.started_by_id = ? OR EXISTS (SELECT 1 FROM recording_segments s WHERE s.recording_id = r.id AND s.user_id = ?)`,
+		userID, userID, limit)
+}
+
+func (m *Manager) list(where string, args ...any) ([]Recording, error) {
+	rows, err := m.db.Query(`SELECT `+recordingColumns+` `+where+` ORDER BY r.started_at_ms DESC LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
 	}
 	var out []Recording
 	for rows.Next() {
-		var r Recording
-		if err := rows.Scan(&r.ID, &r.ChannelID, &r.StartedBy, &r.StartedAt, &r.EndedAt, &r.Status, &r.TranscriptStatus); err != nil {
+		r, err := scanRecording(rows)
+		if err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -68,6 +110,27 @@ func (m *Manager) List(channelID int64, limit int) ([]Recording, error) {
 		}
 	}
 	return out, nil
+}
+
+// ListAll returns every recording on the server, for admins.
+func (m *Manager) ListAll(limit int) ([]Recording, error) {
+	return m.list(``, limit)
+}
+
+// IsParticipant reports whether the user started the recording or has a
+// track in it. Such a user keeps access when the channel is gone or they
+// are no longer its member.
+func (m *Manager) IsParticipant(recordingID, userID int64) (bool, error) {
+	var one int
+	err := m.db.QueryRow(
+		`SELECT 1 FROM recordings r WHERE r.id = ? AND (r.started_by_id = ?
+		 OR EXISTS (SELECT 1 FROM recording_segments s WHERE s.recording_id = r.id AND s.user_id = ?))`,
+		recordingID, userID, userID,
+	).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (m *Manager) segments(recordingID int64) ([]Segment, error) {
@@ -125,19 +188,13 @@ func (m *Manager) OpenSegment(ctx context.Context, recordingID, segmentID int64)
 
 // Cleanup deletes finished recordings older than retentionDays, files first.
 func (m *Manager) Cleanup(retentionDays int) (int, error) {
+	m.maintenance.Lock()
+	defer m.maintenance.Unlock()
 	cutoff := time.Now().AddDate(0, 0, -retentionDays).UnixMilli()
-	rows, err := m.db.Query(`SELECT id FROM recordings WHERE started_at_ms < ? AND status != ?`, cutoff, StatusRecording)
+	ids, err := m.recordingIDs(`SELECT id FROM recordings WHERE started_at_ms < ? AND status != ?`, cutoff, StatusRecording)
 	if err != nil {
 		return 0, err
 	}
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err == nil {
-			ids = append(ids, id)
-		}
-	}
-	rows.Close()
 
 	removed := 0
 	for _, id := range ids {
@@ -151,18 +208,10 @@ func (m *Manager) Cleanup(retentionDays int) (int, error) {
 }
 
 func (m *Manager) delete(recordingID int64) error {
-	rows, err := m.db.Query(`SELECT storage_key FROM recording_segments WHERE recording_id = ? AND storage_key != ''`, recordingID)
+	keys, err := scanColumn[string](m.db, `SELECT storage_key FROM recording_segments WHERE recording_id = ? AND storage_key != ''`, recordingID)
 	if err != nil {
 		return err
 	}
-	var keys []string
-	for rows.Next() {
-		var k string
-		if err := rows.Scan(&k); err == nil {
-			keys = append(keys, k)
-		}
-	}
-	rows.Close()
 	// The fixed key, not the column: a transcript being stored right now
 	// is not in the column yet.
 	keys = append(keys, transcriptKey(recordingID))
@@ -175,11 +224,24 @@ func (m *Manager) delete(recordingID int64) error {
 		}
 	}
 	_ = os.RemoveAll(m.sessionTmpDir(recordingID))
-	if _, err := m.db.Exec(`DELETE FROM recording_segments WHERE recording_id = ?`, recordingID); err != nil {
+	return m.deleteRows(recordingID)
+}
+
+// deleteRows removes a recording and its segments from the database at
+// once: a half-deleted recording would show up without its audio.
+func (m *Manager) deleteRows(recordingID int64) error {
+	tx, err := m.db.Begin()
+	if err != nil {
 		return err
 	}
-	_, err = m.db.Exec(`DELETE FROM recordings WHERE id = ?`, recordingID)
-	return err
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM recording_segments WHERE recording_id = ?`, recordingID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM recordings WHERE id = ?`, recordingID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // RecoverInterrupted finishes recordings that were running when the server
@@ -202,14 +264,22 @@ func (m *Manager) InterruptedRecordings() ([]int64, error) {
 	return m.recordingIDs(`SELECT id FROM recordings WHERE status = ?`, StatusRecording)
 }
 
-// RecoverRecordings stores what interrupted recordings left on disk.
+// RecoverRecordings stores what interrupted recordings left on disk. A
+// recording that fails does not hold up the others.
 func (m *Manager) RecoverRecordings(ids []int64) error {
+	return m.settleAll(ids, true)
+}
+
+func (m *Manager) settleAll(ids []int64, interrupted bool) error {
+	m.maintenance.Lock()
+	defer m.maintenance.Unlock()
+	var errs []error
 	for _, id := range ids {
-		if err := m.settle(id, true); err != nil {
-			return err
+		if err := m.settle(id, interrupted); err != nil {
+			errs = append(errs, fmt.Errorf("recording %d: %w", id, err))
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // RetryFailedUploads uploads segments that a storage outage left on the
@@ -222,28 +292,28 @@ func (m *Manager) RetryFailedUploads() error {
 	if err != nil {
 		return err
 	}
-	for _, id := range ids {
-		if err := m.settle(id, false); err != nil {
-			return err
-		}
-	}
-	return nil
+	return m.settleAll(ids, false)
 }
 
 func (m *Manager) recordingIDs(query string, args ...any) ([]int64, error) {
-	rows, err := m.db.Query(query, args...)
+	return scanColumn[int64](m.db, query, args...)
+}
+
+func scanColumn[T any](db *sql.DB, query string, args ...any) ([]T, error) {
+	rows, err := db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var ids []int64
+	var out []T
 	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err == nil {
-			ids = append(ids, id)
+		var v T
+		if err := rows.Scan(&v); err != nil {
+			return nil, err
 		}
+		out = append(out, v)
 	}
-	return ids, rows.Err()
+	return out, rows.Err()
 }
 
 // settle moves a recording's unstored segments to storage and records the
@@ -251,8 +321,12 @@ func (m *Manager) recordingIDs(query string, args ...any) ([]int64, error) {
 // files (interrupted = true); a failed one keeps its end time.
 func (m *Manager) settle(id int64, interrupted bool) error {
 	var channelID, startedAt, endedAt int64
-	if err := m.db.QueryRow(`SELECT channel_id, started_at_ms, ended_at_ms FROM recordings WHERE id = ?`, id).
-		Scan(&channelID, &startedAt, &endedAt); err != nil {
+	err := m.db.QueryRow(`SELECT channel_id, started_at_ms, ended_at_ms FROM recordings WHERE id = ?`, id).
+		Scan(&channelID, &startedAt, &endedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil // removed by retention since it was listed
+	}
+	if err != nil {
 		return err
 	}
 	segRows, err := m.db.Query(`SELECT id, started_at_ms, storage_key, format FROM recording_segments WHERE recording_id = ? AND stored = 0`, id)
@@ -266,11 +340,16 @@ func (m *Manager) settle(id int64, interrupted bool) error {
 	var segs []seg
 	for segRows.Next() {
 		var s seg
-		if err := segRows.Scan(&s.id, &s.startedAt, &s.key, &s.format); err == nil {
-			segs = append(segs, s)
+		if err := segRows.Scan(&s.id, &s.startedAt, &s.key, &s.format); err != nil {
+			segRows.Close()
+			return err
 		}
+		segs = append(segs, s)
 	}
 	segRows.Close()
+	if err := segRows.Err(); err != nil {
+		return err
+	}
 
 	ended := max(startedAt, endedAt)
 	failed := false
@@ -281,6 +360,20 @@ func (m *Manager) settle(id int64, interrupted bool) error {
 			failed = true
 		case interrupted && rec.end > 0:
 			ended = max(ended, rec.end)
+		}
+	}
+	if !failed {
+		var stored int
+		if err := m.db.QueryRow(`SELECT COUNT(*) FROM recording_segments WHERE recording_id = ? AND stored = 1`, id).
+			Scan(&stored); err != nil {
+			return err
+		}
+		if stored == 0 {
+			// Nothing survived the crash: removed like a recording stopped
+			// without audio, instead of an empty card until retention.
+			_ = os.RemoveAll(m.sessionTmpDir(id))
+			logger.Info("recording: %d recovered without audio, removed", id)
+			return m.deleteRows(id)
 		}
 	}
 	status := StatusReady
@@ -337,6 +430,9 @@ func (m *Manager) recoverSegment(recordingID, segmentID, startedAt int64, key, f
 	if err := m.blobs.PutFile(ctx, key, tmp); err != nil {
 		return recovered{}, err
 	}
-	_, err = m.db.Exec(`UPDATE recording_segments SET duration_ms = ?, stored = 1 WHERE id = ?`, max(0, end-startedAt), segmentID)
+	// The file's age only estimates the length; the exact one, saved
+	// before a failed upload, stays.
+	_, err = m.db.Exec(`UPDATE recording_segments SET stored = 1,
+		duration_ms = CASE WHEN duration_ms = 0 THEN ? ELSE duration_ms END WHERE id = ?`, max(0, end-startedAt), segmentID)
 	return recovered{end: end}, err
 }

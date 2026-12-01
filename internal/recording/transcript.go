@@ -33,11 +33,7 @@ func (m *Manager) recorded(channelID, recordingID int64) {
 
 // Get returns one recording with its stored segments.
 func (m *Manager) Get(recordingID int64) (Recording, error) {
-	var r Recording
-	err := m.db.QueryRow(
-		`SELECT id, channel_id, started_by_name, started_at_ms, ended_at_ms, status, transcript_status
-		 FROM recordings WHERE id = ?`, recordingID,
-	).Scan(&r.ID, &r.ChannelID, &r.StartedBy, &r.StartedAt, &r.EndedAt, &r.Status, &r.TranscriptStatus)
+	r, err := scanRecording(m.db.QueryRow(`SELECT `+recordingColumns+` WHERE r.id = ?`, recordingID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return r, ErrNotFound
 	}
@@ -48,16 +44,18 @@ func (m *Manager) Get(recordingID int64) (Recording, error) {
 	return r, err
 }
 
-// QueueTranscript marks a finished recording with stored audio for
+// QueueTranscript marks a ready recording with stored audio for
 // transcription. Only one that has no transcript yet or whose transcript
 // failed is queued: a ready transcript is not redone (each run takes the
 // server's CPU), and one still recording, queued or running is left alone.
+// A failed recording waits until its missing segments are stored: its
+// transcript would lack them for good.
 func (m *Manager) QueueTranscript(recordingID int64) (bool, error) {
 	res, err := m.db.Exec(
 		`UPDATE recordings SET transcript_status = ?, transcript_attempts = 0
-		 WHERE id = ? AND status != ? AND transcript_status IN (?, ?)
+		 WHERE id = ? AND status = ? AND transcript_status IN (?, ?)
 		 AND EXISTS (SELECT 1 FROM recording_segments WHERE recording_id = recordings.id AND stored = 1)`,
-		TranscriptPending, recordingID, StatusRecording, TranscriptNone, TranscriptFailed,
+		TranscriptPending, recordingID, StatusReady, TranscriptNone, TranscriptFailed,
 	)
 	if err != nil {
 		return false, err

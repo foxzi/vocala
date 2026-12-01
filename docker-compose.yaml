@@ -9,12 +9,30 @@ services:
       - "40000-40200:40000-40200/udp"
       - "40201:40201/tcp"
     environment:
+      # Call recording is off unless VOCALA_RECORDING=true is set in .env
+      # (or recording.enabled in config.yaml).
+      VOCALA_RECORDING: ${VOCALA_RECORDING:-}
       # Call transcription: set VOCALA_STT_URL=http://whisper:8000 in .env
       # and start with `docker compose --profile stt up -d`.
       VOCALA_STT_URL: ${VOCALA_STT_URL:-}
       # Empty unless set in .env, so transcription.model in config.yaml
       # still applies. The language is set in config.yaml (default ru).
       VOCALA_STT_MODEL: ${VOCALA_STT_MODEL:-}
+      # Transcription through the platform instead of the whisper service:
+      # VOCALA_STT_BACKEND=platform, VOCALA_STT_URL=<its API domain>.
+      VOCALA_STT_BACKEND: ${VOCALA_STT_BACKEND:-}
+      VOCALA_STT_KEY: ${VOCALA_STT_KEY:-}
+      # Recordings and transcripts storage; empty values leave config.yaml
+      # in charge. Keep the S3 keys here (.env), not in config.yaml.
+      VOCALA_STORAGE_BACKEND: ${VOCALA_STORAGE_BACKEND:-}
+      VOCALA_STORAGE_DIR: ${VOCALA_STORAGE_DIR:-}
+      VOCALA_S3_ENDPOINT: ${VOCALA_S3_ENDPOINT:-}
+      VOCALA_S3_REGION: ${VOCALA_S3_REGION:-}
+      VOCALA_S3_BUCKET: ${VOCALA_S3_BUCKET:-}
+      VOCALA_S3_PREFIX: ${VOCALA_S3_PREFIX:-}
+      VOCALA_S3_ACCESS_KEY: ${VOCALA_S3_ACCESS_KEY:-}
+      VOCALA_S3_SECRET_KEY: ${VOCALA_S3_SECRET_KEY:-}
+      VOCALA_S3_INSECURE: ${VOCALA_S3_INSECURE:-}
     volumes:
       - vocala-data:/app/data
       - ./config.yaml:/app/config.yaml:ro
