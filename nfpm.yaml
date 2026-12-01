@@ -62,6 +62,11 @@ overrides:
   deb:
     depends:
       - libc6
+      - ffmpeg # mixes the tracks of a recording (ADR-0002)
   rpm:
     depends:
       - glibc
+    # ffmpeg comes from RPM Fusion on most RPM distributions: without it
+    # everything works but mixing.
+    recommends:
+      - ffmpeg

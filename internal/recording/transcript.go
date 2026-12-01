@@ -26,6 +26,7 @@ func (m *Manager) OnRecorded(fn func(channelID, recordingID int64)) {
 }
 
 func (m *Manager) recorded(channelID, recordingID int64) {
+	m.queueMix(recordingID)
 	if m.onRecorded != nil {
 		m.onRecorded(channelID, recordingID)
 	}
@@ -54,7 +55,7 @@ func (m *Manager) QueueTranscript(recordingID int64) (bool, error) {
 	res, err := m.db.Exec(
 		`UPDATE recordings SET transcript_status = ?, transcript_attempts = 0
 		 WHERE id = ? AND status = ? AND transcript_status IN (?, ?)
-		 AND EXISTS (SELECT 1 FROM recording_segments WHERE recording_id = recordings.id AND stored = 1)`,
+		 AND EXISTS (SELECT 1 FROM recording_segments WHERE recording_id = recordings.id AND stored = 1 AND audio_deleted = 0)`,
 		TranscriptPending, recordingID, StatusReady, TranscriptNone, TranscriptFailed,
 	)
 	if err != nil {

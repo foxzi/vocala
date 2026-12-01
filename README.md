@@ -8,8 +8,11 @@ Self-hosted voice chat server with WebRTC SFU, text chat, webcam support, and ad
 - **Webcam support** -- Camera grid with per-user video streams
 - **Text chat** -- Persistent messages with emoji reactions in voice channels
 - **Screen sharing** -- Share your screen with live preview thumbnails
-- **Call recording** -- Server-side, one audio track per participant, 30-day retention (off by default, `VOCALA_RECORDING=true`)
+- **Call recording** -- Server-side, one audio track per participant, retention set by an admin (off by default, `VOCALA_RECORDING=true`)
 - **Transcripts** -- Self-hosted Whisper (speaches); the transcript knows who spoke
+- **Meetings by link** -- A room with a link for colleagues and guests, organizer controls
+- **Recording policy** -- Who records where, retention of tracks, mixed audio and transcripts, set by an admin
+- **API and MCP** -- Personal tokens let an AI agent list, read and search transcripts
 - **Private channels** -- Invite-only channels with member management and invite links
 - **Guest access** -- Temporary guest invite links with channel-scoped guest sessions
 - **Built-in TURN/TURNS** -- Embedded [Pion TURN](https://github.com/pion/turn) with TLS support

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/foxzi/vocala/internal/logger"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"github.com/foxzi/vocala/internal/auth"
 	"github.com/foxzi/vocala/internal/channel"
 	"github.com/foxzi/vocala/internal/database"
+	"github.com/foxzi/vocala/internal/recording"
 	rtc "github.com/foxzi/vocala/internal/webrtc"
 	"github.com/gorilla/websocket"
 	"golang.org/x/time/rate"
@@ -69,7 +71,8 @@ type Client struct {
 	SendMedia      chan []byte // binary media frames
 	wsMedia        atomic.Bool // this client sends audio over WS instead of WebRTC (mobile fallback)
 	IsGuest        bool
-	GuestChannelID int64 // if guest, restrict to this channel only
+	GuestChannelID int64  // if guest, restrict to this channel only
+	guestToken     string // the guest's session, ended when kicked out of a meeting
 }
 
 type Hub struct {
@@ -415,6 +418,7 @@ func HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 			Username:       gs.GuestName + " (guest)",
 			IsGuest:        true,
 			GuestChannelID: gs.ChannelID,
+			guestToken:     guestToken,
 			Conn:           conn,
 			Send:           make(chan []byte, 1024),
 			SendPriority:   make(chan []byte, 64),
@@ -649,11 +653,15 @@ func handleMessage(c *Client, msg Message) {
 
 		if oldCh > 0 {
 			channelUsersChanged(oldCh)
+			if oldCh != p.ChannelID {
+				leftCall(oldCh)
+			}
 		}
 		broadcastChannelUpdate(p.ChannelID)
 		broadcastPresence()
 
-		sendRecordingState(c.UserID, p.ChannelID)
+		joinedCall(c, p.ChannelID)
+		sendRecordingState(c, p.ChannelID)
 
 		// Send current screen preview to the joining user if one exists
 		previewMu.RLock()
@@ -726,6 +734,7 @@ func handleMessage(c *Client, msg Message) {
 			cleanupWebRTC(chID, c.UserID)
 			clearPreviewIfSharer(chID, c.UserID)
 			channelUsersChanged(chID)
+			leftCall(chID)
 		}
 		broadcastPresence()
 
@@ -1517,6 +1526,56 @@ func KickFromChannel(channelID, userID int64) {
 		"channel_id": channelID,
 	})
 	GlobalHub.SendToPriority(userID, msg)
+}
+
+// DisconnectUser closes the user's connection: a deactivated account, a
+// guest sent out of a meeting.
+func DisconnectUser(userID int64) {
+	GlobalHub.mu.RLock()
+	c := GlobalHub.clients[userID]
+	GlobalHub.mu.RUnlock()
+	if c != nil {
+		c.Conn.Close()
+	}
+}
+
+// KickFromMeeting sends a participant out of a meeting (ADR-0002 §7): a
+// guest loses their session, a signed-in user their membership, so the
+// link has to let them in again (a locked meeting will not).
+func KickFromMeeting(channelID, userID int64) {
+	GlobalHub.mu.RLock()
+	c := GlobalHub.clients[userID]
+	GlobalHub.mu.RUnlock()
+	if c != nil && c.IsGuest {
+		if c.GuestChannelID != channelID {
+			return
+		}
+		channel.DeleteGuestSession(c.guestToken)
+		KickFromChannel(channelID, userID)
+		c.Conn.Close()
+		return
+	}
+	channel.RemoveMember(channelID, userID)
+	KickFromChannel(channelID, userID)
+}
+
+// EndMeetingCall sends everyone out of an ended meeting and stops its
+// recording.
+func EndMeetingCall(channelID int64) {
+	if recorder != nil {
+		if err := recorder.Stop(channelID); err != nil && !errors.Is(err, recording.ErrNotRecording) {
+			logger.Error("signaling: stop recording of ended meeting %d: %v", channelID, err)
+		}
+	}
+	for _, u := range channel.GetUsers(channelID) {
+		GlobalHub.mu.RLock()
+		c := GlobalHub.clients[u.ID]
+		GlobalHub.mu.RUnlock()
+		KickFromChannel(channelID, u.ID)
+		if c != nil && c.IsGuest {
+			c.Conn.Close()
+		}
+	}
 }
 
 // ClearChannelPreview removes the stored screen preview for a channel (e.g. when channel is deleted).

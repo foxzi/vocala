@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/foxzi/vocala/internal/database"
+	"github.com/foxzi/vocala/internal/settings"
 )
 
 var validChannelName = regexp.MustCompile(`^[a-zA-Z0-9_\-. ]{1,50}$`)
@@ -24,6 +25,41 @@ type Channel struct {
 	IsDM        bool
 	DMUserA     int64
 	DMUserB     int64
+
+	// A meeting by link (ADR-0002 §7): a temporary channel with a title
+	// and a link token. Times are unix seconds.
+	MeetingTitle     string `json:",omitempty"`
+	MeetingToken     string `json:",omitempty"`
+	MeetingExpiresAt int64  `json:",omitempty"`
+	MeetingClosedAt  int64  `json:",omitempty"`
+	MeetingLocked    bool   `json:",omitempty"`
+}
+
+// IsMeeting reports whether the channel is a meeting by link.
+func (ch *Channel) IsMeeting() bool { return ch.MeetingToken != "" }
+
+// Kind is the channel's kind for the recording policy: dm, meeting, group
+// (temporary channels are private too, so they go first), private, public.
+func (ch *Channel) Kind() settings.Kind {
+	switch {
+	case ch.IsDM:
+		return settings.KindDM
+	case ch.IsMeeting():
+		return settings.KindMeeting
+	case ch.IsEphemeral:
+		return settings.KindGroup
+	case ch.IsPrivate:
+		return settings.KindPrivate
+	}
+	return settings.KindPublic
+}
+
+// DisplayName is what people see: the meeting's title, else the name.
+func (ch *Channel) DisplayName() string {
+	if ch.IsMeeting() && ch.MeetingTitle != "" {
+		return ch.MeetingTitle
+	}
+	return ch.Name
 }
 
 type DMSummary struct {
@@ -116,9 +152,11 @@ func ListForUser(userID int64, isAdmin bool) ([]Channel, error) {
 func GetByID(id int64) (*Channel, error) {
 	var ch Channel
 	err := database.DB.QueryRow(
-		`SELECT id, name, created_by, is_private, is_ephemeral, is_dm, dm_user_a, dm_user_b
+		`SELECT id, name, created_by, is_private, is_ephemeral, is_group, is_dm, dm_user_a, dm_user_b,
+		        meeting_title, meeting_token, meeting_expires_at, meeting_closed_at, meeting_locked
 		 FROM channels WHERE id = ?`, id,
-	).Scan(&ch.ID, &ch.Name, &ch.CreatedBy, &ch.IsPrivate, &ch.IsEphemeral, &ch.IsDM, &ch.DMUserA, &ch.DMUserB)
+	).Scan(&ch.ID, &ch.Name, &ch.CreatedBy, &ch.IsPrivate, &ch.IsEphemeral, &ch.IsGroup, &ch.IsDM, &ch.DMUserA, &ch.DMUserB,
+		&ch.MeetingTitle, &ch.MeetingToken, &ch.MeetingExpiresAt, &ch.MeetingClosedAt, &ch.MeetingLocked)
 	if err != nil {
 		return nil, err
 	}
@@ -185,9 +223,12 @@ func MarkEphemeralEmptyState(channelID int64) {
 // for at least the given duration. Returns the number of channels deleted.
 func CleanupEphemeralOlderThan(emptyFor time.Duration) (int, error) {
 	cutoff := time.Now().Unix() - int64(emptyFor.Seconds())
+	// A meeting lives until its link expires or it is ended, empty or not
+	// (ADR-0002 §7); after that it goes like any temporary channel.
 	rows, err := database.DB.Query(
-		"SELECT id FROM channels WHERE is_ephemeral = 1 AND ephemeral_empty_since > 0 AND ephemeral_empty_since < ?",
-		cutoff,
+		`SELECT id FROM channels WHERE is_ephemeral = 1 AND ephemeral_empty_since > 0 AND ephemeral_empty_since < ?
+		 AND (meeting_token = '' OR meeting_closed_at > 0 OR meeting_expires_at < ?)`,
+		cutoff, time.Now().Unix(),
 	)
 	if err != nil {
 		return 0, err
@@ -248,9 +289,10 @@ func OpenDM(userA, userB int64) (*Channel, error) {
 // "Add people to a huddle") where the user is a member.
 func ListGroupsForUser(userID int64) ([]Channel, error) {
 	rows, err := database.DB.Query(
-		`SELECT c.id, c.name, c.created_by, c.is_private, c.is_ephemeral, c.is_group, c.is_dm, c.dm_user_a, c.dm_user_b
+		`SELECT c.id, c.name, c.created_by, c.is_private, c.is_ephemeral, c.is_group, c.is_dm, c.dm_user_a, c.dm_user_b,
+		        c.meeting_title, c.meeting_token, c.meeting_expires_at, c.meeting_closed_at, c.meeting_locked
 		 FROM channels c
-		 WHERE c.is_group = 1
+		 WHERE c.is_group = 1 AND c.meeting_closed_at = 0
 		   AND (c.created_by = ? OR c.id IN (SELECT channel_id FROM channel_members WHERE user_id = ?))
 		 ORDER BY c.id DESC`,
 		userID, userID,
@@ -262,7 +304,8 @@ func ListGroupsForUser(userID int64) ([]Channel, error) {
 	var out []Channel
 	for rows.Next() {
 		var ch Channel
-		if err := rows.Scan(&ch.ID, &ch.Name, &ch.CreatedBy, &ch.IsPrivate, &ch.IsEphemeral, &ch.IsGroup, &ch.IsDM, &ch.DMUserA, &ch.DMUserB); err != nil {
+		if err := rows.Scan(&ch.ID, &ch.Name, &ch.CreatedBy, &ch.IsPrivate, &ch.IsEphemeral, &ch.IsGroup, &ch.IsDM, &ch.DMUserA, &ch.DMUserB,
+			&ch.MeetingTitle, &ch.MeetingToken, &ch.MeetingExpiresAt, &ch.MeetingClosedAt, &ch.MeetingLocked); err != nil {
 			continue
 		}
 		out = append(out, ch)

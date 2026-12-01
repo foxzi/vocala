@@ -69,6 +69,12 @@
             <div class="p-2" id="dm-list">
                 <div class="text-center text-vc-muted text-xs py-2">No conversations yet</div>
             </div>
+            {{if .MeetingsEnabled}}<div class="px-3 pt-2 border-t border-vc-border mt-1">
+                <button onclick="createMeeting()" class="w-full flex items-center gap-2 px-2 py-1.5 rounded-lg text-sm text-vc-muted hover:text-vc-text hover:bg-vc-hover transition" title="A call with a link for colleagues and guests">
+                    <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 4v16m8-8H4"/></svg>
+                    New meeting
+                </button>
+            </div>{{end}}
             <div id="group-section" class="px-3 pt-2 pb-1 border-t border-vc-border mt-1 hidden">
                 <span class="text-[11px] font-semibold uppercase tracking-wide text-vc-muted">Group conversations</span>
             </div>
@@ -160,10 +166,14 @@
     window.VOCALA_AUTO_JOIN = {{toJSON .AutoJoinChannel}};
     window.VOCALA_IS_ADMIN = {{.User.IsAdmin}};
     window.VOCALA_RECORDING = {{.RecordingEnabled}};
-    window.VOCALA_RECORDING_DAYS = {{.RecordingRetentionDays}};
+    window.VOCALA_AUDIO_DAYS = {{.AudioRetentionDays}};
     window.VOCALA_TRANSCRIPTION = {{.TranscriptionEnabled}};
+    window.VOCALA_USER_ID = {{.User.ID}};
+    window.VOCALA_MEETINGS = {{.MeetingsEnabled}};
+    window.VOCALA_AUTO_JOIN_MEETING = {{toJSON .AutoJoinMeeting}};
 </script>
 <script src="/static/js/recording.js?v={{.CacheBust}}"></script>
+<script src="/static/js/meetings.js?v={{.CacheBust}}"></script>
 <script src="/static/js/app.js?v={{.CacheBust}}"></script>
 {{end}}
 

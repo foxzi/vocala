@@ -82,8 +82,16 @@ storage:
 recording:
   enabled: false            # off by default; VOCALA_RECORDING=true enables it
   tmp_dir: ""               # files being written; default <storage.local.dir>/tmp
-  max_hours: 4              # stop a forgotten recording (0 = no limit)
-  retention_days: 30        # delete older recordings (0 = keep forever)
+  max_hours: 4              # stop a forgotten recording (0 = no limit); a hard ceiling
+  # Who records, retention, meetings and the API are set in Admin →
+  # Recording. Defaults for them, and keys the web interface cannot change:
+  # settings:
+  #   tracks_retention_hours: "24"
+  #   audio_retention_days: "7"
+  #   transcript_retention_days: "0"   # forever
+  #   record.public.who: "admin"       # admin, member or nobody
+  #   record.private.auto: "false"
+  # locked: [record.public.who]
 
 # Transcripts of recordings by a self-hosted speech service (speaches /
 # faster-whisper, see the `whisper` service in docker-compose.yaml).

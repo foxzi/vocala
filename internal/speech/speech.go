@@ -17,6 +17,7 @@ import (
 	"regexp"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/foxzi/vocala/internal/logger"
 )
@@ -181,6 +182,25 @@ func (c *Client) Prepare(ctx context.Context) {
 	}
 }
 
+// Check asks the service whether it is up (GET /health).
+func (c *Client) Check(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/health", nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return fmt.Errorf("%w: %v", ErrUnavailable, err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("service answered %d", resp.StatusCode)
+	}
+	return nil
+}
+
 // Ready is closed once the model is downloaded and loaded.
 func (c *Client) Ready() <-chan struct{} {
 	return c.ready
@@ -254,5 +274,54 @@ func Clean(text string) string {
 			return ""
 		}
 	}
+	if repetitive(text) || empty(text) {
+		return ""
+	}
 	return text
+}
+
+// Whisper loops on noise: one letter for hundreds of characters
+// ("Аааа…"), one word over and over. People do not talk like that.
+const (
+	maxSameRune = 10 // the same character in a row
+	maxSameWord = 5  // the same word in a row
+)
+
+func repetitive(text string) bool {
+	var prev rune
+	run := 0
+	for _, r := range text {
+		if r == prev && unicode.IsLetter(r) {
+			if run++; run > maxSameRune {
+				return true
+			}
+			continue
+		}
+		prev, run = r, 1
+	}
+	words := strings.FieldsFunc(strings.ToLower(text), func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+	same := 1
+	for i := 1; i < len(words); i++ {
+		if words[i] != words[i-1] {
+			same = 1
+			continue
+		}
+		if same++; same > maxSameWord {
+			return true
+		}
+	}
+	return false
+}
+
+// empty: nothing but punctuation, or a lone "0" (Whisper's noise; a
+// spoken number such as "15." stays).
+func empty(text string) bool {
+	hasDigit := false
+	for _, r := range text {
+		if unicode.IsLetter(r) {
+			return false
+		}
+		hasDigit = hasDigit || unicode.IsDigit(r)
+	}
+	return !hasDigit || strings.Trim(text, ".,!?… ") == "0"
 }

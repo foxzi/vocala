@@ -33,16 +33,7 @@ type Line struct {
 //
 //	[00:01:23] Ivan: …
 func Render(r recording.Recording, lines []Line, skipped []Skipped) string {
-	sort.SliceStable(lines, func(i, j int) bool { return lines[i].At < lines[j].At })
-	merged := make([]Line, 0, len(lines))
-	for _, l := range lines {
-		if n := len(merged); n > 0 && merged[n-1].Speaker == l.Speaker && l.At-merged[n-1].End < mergeGap {
-			merged[n-1].Text += " " + l.Text
-			merged[n-1].End = max(merged[n-1].End, l.End)
-			continue
-		}
-		merged = append(merged, l)
-	}
+	merged := Merge(lines)
 
 	var b strings.Builder
 	started := time.UnixMilli(r.StartedAt)
@@ -63,6 +54,37 @@ func Render(r recording.Recording, lines []Line, skipped []Skipped) string {
 		fmt.Fprintf(&b, "[%s] %s: %s\n\n", clock(l.At), oneLine(l.Speaker), oneLine(l.Text))
 	}
 	return b.String()
+}
+
+// Merge orders the phrases of all participants in time and joins a
+// speaker's consecutive phrases closer than mergeGap: the lines of the
+// transcript, as stored for search and as rendered.
+func Merge(lines []Line) []Line {
+	sort.SliceStable(lines, func(i, j int) bool { return lines[i].At < lines[j].At })
+	merged := make([]Line, 0, len(lines))
+	for _, l := range lines {
+		if n := len(merged); n > 0 && merged[n-1].Speaker == l.Speaker && l.At-merged[n-1].End < mergeGap {
+			merged[n-1].Text += " " + l.Text
+			merged[n-1].End = max(merged[n-1].End, l.End)
+			continue
+		}
+		merged = append(merged, l)
+	}
+	return merged
+}
+
+// StoredLines turns merged lines into the rows kept for search.
+func StoredLines(merged []Line) []recording.TranscriptLine {
+	out := make([]recording.TranscriptLine, 0, len(merged))
+	for _, l := range merged {
+		out = append(out, recording.TranscriptLine{
+			AtMs:    l.At.Milliseconds(),
+			Speaker: oneLine(l.Speaker),
+			Guest:   recording.IsGuestName(l.Speaker),
+			Text:    oneLine(l.Text),
+		})
+	}
+	return out
 }
 
 func speakers(r recording.Recording) []string {

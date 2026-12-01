@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/foxzi/vocala/internal/auth"
@@ -55,12 +57,20 @@ func setupRecording() {
 	m, err := recording.NewManager(database.DB, blobs, recording.Config{
 		TmpDir:      tmpDir,
 		MaxDuration: time.Duration(cfg.Recording.MaxHours) * time.Hour,
+		Policy:      policyStore.Get,
 	})
 	if err != nil {
 		logger.Error("recording: disabled, %v", err)
 		return
 	}
+	if path, err := exec.LookPath("ffmpeg"); err == nil {
+		ffmpegPath = path
+		m.SetFFmpeg(path)
+	} else {
+		logger.Warn("recording: ffmpeg not found, tracks are not mixed into one file (install ffmpeg)")
+	}
 	setupTranscription(m, tmpDir)
+	m.SetTranscribing(transcriber != nil)
 	// Which recordings were interrupted is decided now, before new ones can
 	// start; moving their files to storage (maybe slow S3) goes on in the
 	// background, with uploads a storage outage left behind.
@@ -84,17 +94,44 @@ func setupRecording() {
 	signaling.SetRecorder(m)
 	logger.Info("recording: enabled, files in %s", where)
 
-	if days := cfg.Recording.RetentionDays; days > 0 {
-		go func() {
-			for {
-				if n, err := m.Cleanup(days); err != nil {
-					logger.Error("recording cleanup error: %v", err)
-				} else if n > 0 {
-					logger.Info("recording cleanup: removed %d old recordings", n)
-				}
-				time.Sleep(6 * time.Hour)
-			}
-		}()
+	go m.RunMixer(context.Background())
+	go m.BackfillTranscriptLines(context.Background())
+	go func() {
+		for {
+			runRetention()
+			time.Sleep(time.Hour)
+		}
+	}()
+}
+
+// ffmpegPath is "" when ffmpeg is missing (no mixing).
+var ffmpegPath string
+
+// retentionMu keeps two retention passes from running at once.
+var retentionMu sync.Mutex
+
+// runRetention applies the retention settings; on a server upgraded from
+// before ADR-0002 it only logs what the first pass would delete until the
+// admin confirms it.
+func runRetention() {
+	if recorder == nil {
+		return
+	}
+	retentionMu.Lock()
+	defer retentionMu.Unlock()
+	p := policyStore.Get()
+	if !p.RetentionArmed {
+		if would, err := recorder.Retain(p, time.Now(), true); err == nil && !would.Empty() {
+			logger.Warn("recording: retention waits for the admin's confirmation (Admin → Recording); it would remove %s", would)
+		}
+		return
+	}
+	done, err := recorder.Retain(p, time.Now(), false)
+	if err != nil {
+		logger.Error("recording: retention: %v", err)
+	}
+	if !done.Empty() {
+		logger.Info("recording: retention removed %s", done)
 	}
 }
 
@@ -192,7 +229,9 @@ func handleRecordings(w http.ResponseWriter, r *http.Request) {
 	json.NewEncoder(w).Encode(list)
 }
 
-// handleRecordingAudio streams one participant's segment:
+// handleRecordingAudio streams the mixed recording or one participant's
+// segment; download=1 (a file to save) is for admins only (ADR-0002 §4):
+// GET /api/recordings/audio?recording_id=N&mix=1
 // GET /api/recordings/audio?recording_id=N&segment_id=M
 func handleRecordingAudio(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -204,7 +243,23 @@ func handleRecordingAudio(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	user := userFromContext(r)
+	// Nothing of a recording's audio is cached: retention and a revoked
+	// access must take effect at once.
+	w.Header().Set("Cache-Control", "no-store")
+	download := r.URL.Query().Get("download") == "1"
+	if download && !user.IsAdmin {
+		http.Error(w, "only admins can download recordings", http.StatusForbidden)
+		return
+	}
 	recID, err1 := strconv.ParseInt(r.URL.Query().Get("recording_id"), 10, 64)
+	if r.URL.Query().Get("mix") == "1" {
+		if err1 != nil {
+			http.Error(w, "invalid id", http.StatusBadRequest)
+			return
+		}
+		serveMix(w, r, user, recID, download)
+		return
+	}
 	segID, err2 := strconv.ParseInt(r.URL.Query().Get("segment_id"), 10, 64)
 	if err1 != nil || err2 != nil {
 		http.Error(w, "invalid id", http.StatusBadRequest)
@@ -228,21 +283,15 @@ func handleRecordingAudio(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	// A stored segment never changes, so its id is its version. A browser
-	// that has it gets 304 before the storage (maybe S3) is asked.
-	etag := `"seg-` + strconv.FormatInt(segID, 10) + `"`
-	w.Header().Set("ETag", etag)
-	w.Header().Set("Cache-Control", "private, max-age=86400")
-	if etagMatches(r.Header.Get("If-None-Match"), etag) {
-		w.WriteHeader(http.StatusNotModified)
-		return
+	// Once mixed, single voices are for admins only: clean tracks of one
+	// person are the material voice cloning needs (ADR-0002 §2–3).
+	if !user.IsAdmin {
+		if rec, err := recorder.Get(recID); err == nil && rec.MixStatus == recording.MixReady {
+			http.Error(w, "listen to the mixed recording", http.StatusForbidden)
+			return
+		}
 	}
 	rc, format, err := recorder.OpenSegment(r.Context(), recID, segID)
-	if err != nil {
-		// An error must not be cached for a day and confirmed by 304s.
-		w.Header().Del("ETag")
-		w.Header().Set("Cache-Control", "no-store")
-	}
 	if errors.Is(err, recording.ErrNotFound) || errors.Is(err, storage.ErrNotFound) {
 		http.NotFound(w, r)
 		return
@@ -255,8 +304,49 @@ func handleRecordingAudio(w http.ResponseWriter, r *http.Request) {
 	defer rc.Close()
 
 	name := "recording-" + strconv.FormatInt(recID, 10) + "-" + strconv.FormatInt(segID, 10) + "." + format
-	w.Header().Set("Content-Type", "audio/"+format) // ogg, webm or mp4
-	w.Header().Set("Content-Disposition", `inline; filename="`+name+`"`)
+	serveAudio(w, r, rc, name, "audio/"+format, download) // ogg, webm or mp4
+}
+
+func serveMix(w http.ResponseWriter, r *http.Request, user *auth.User, recID int64, download bool) {
+	chID, err := recorder.RecordingChannel(recID)
+	if errors.Is(err, recording.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		logger.Error("recording mix: %v", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	if ok, err := canSeeRecording(user, recID, chID); err != nil {
+		logger.Error("recording mix: %v", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	} else if !ok {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	rc, err := recorder.OpenMix(r.Context(), recID)
+	if errors.Is(err, recording.ErrNotFound) || errors.Is(err, storage.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		logger.Error("recording mix: %v", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	defer rc.Close()
+	serveAudio(w, r, rc, "recording-"+strconv.FormatInt(recID, 10)+".ogg", "audio/ogg", download)
+}
+
+func serveAudio(w http.ResponseWriter, r *http.Request, rc io.ReadCloser, name, contentType string, download bool) {
+	disposition := "inline"
+	if download {
+		disposition = "attachment"
+	}
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Disposition", disposition+`; filename="`+name+`"`)
 	if rs, ok := rc.(io.ReadSeeker); ok {
 		// Range requests let the browser seek inside the recording.
 		http.ServeContent(w, r, name, time.Time{}, rs)
@@ -265,14 +355,47 @@ func handleRecordingAudio(w http.ResponseWriter, r *http.Request) {
 	io.Copy(w, rc)
 }
 
-// etagMatches reports whether an If-None-Match header names etag: a list,
-// a weak tag (W/"…") or "*" count, as in http.ServeContent.
-func etagMatches(header, etag string) bool {
-	for _, tag := range strings.Split(header, ",") {
-		tag = strings.TrimPrefix(strings.TrimSpace(tag), "W/")
-		if tag == etag || tag == "*" {
-			return true
-		}
+// handleRecordingDelete removes a recording: whoever started it, or an
+// admin any recording (ADR-0002 §5):
+// POST /api/recordings/delete recording_id=N
+func handleRecordingDelete(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
 	}
-	return false
+	if recorder == nil {
+		http.NotFound(w, r)
+		return
+	}
+	user := userFromContext(r)
+	recID, err := strconv.ParseInt(r.FormValue("recording_id"), 10, 64)
+	if err != nil {
+		http.Error(w, "invalid recording_id", http.StatusBadRequest)
+		return
+	}
+	rec, err := recorder.Get(recID)
+	if errors.Is(err, recording.ErrNotFound) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
+		logger.Error("delete recording: %v", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	if !user.IsAdmin && (rec.StartedByID == 0 || rec.StartedByID != user.ID) {
+		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	switch err := recorder.DeleteRecording(recID); {
+	case errors.Is(err, recording.ErrActive):
+		http.Error(w, "stop the recording first", http.StatusConflict)
+		return
+	case err != nil:
+		logger.Error("delete recording %d: %v", recID, err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	logger.Info("recording: %d deleted by %s", recID, user.Username)
+	w.WriteHeader(http.StatusNoContent)
 }

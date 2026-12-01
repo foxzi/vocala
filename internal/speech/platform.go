@@ -130,6 +130,9 @@ func (p *Platform) Ready() <-chan struct{} {
 	return p.ready
 }
 
+// Check asks the platform whether it accepts the key.
+func (p *Platform) Check(ctx context.Context) error { return p.check(ctx) }
+
 func (p *Platform) check(ctx context.Context) error {
 	resp, cancel, err := p.get(ctx, "/v1/audio/jobs/"+nilJob)
 	if err != nil {

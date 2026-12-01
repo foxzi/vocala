@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/foxzi/vocala/internal/database"
+	"github.com/foxzi/vocala/internal/settings"
 	"github.com/foxzi/vocala/internal/storage"
 	"github.com/pion/rtp"
 )
@@ -38,7 +39,7 @@ func reopen(t *testing.T, dir string) *fixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := NewManager(database.DB, blobs, Config{TmpDir: filepath.Join(dir, "storage", "tmp")})
+	m, err := NewManager(database.DB, blobs, Config{TmpDir: filepath.Join(dir, "storage", "tmp"), Policy: keepAll})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -557,7 +558,7 @@ func flakyFixture(t *testing.T, blobs *flakyBlobs) *Manager {
 	}
 	blobs.Local = local
 	m, err := NewManager(database.DB, blobs, Config{
-		TmpDir: filepath.Join(dir, "storage", "tmp"), UploadAttempts: 3, UploadBackoff: time.Millisecond,
+		TmpDir: filepath.Join(dir, "storage", "tmp"), UploadAttempts: 3, UploadBackoff: time.Millisecond, Policy: keepAll,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -761,7 +762,7 @@ func TestRecordingsOfParticipants(t *testing.T) {
 		t.Error("bob lost access with the channel")
 	}
 	rec, err := f.m.Get(st.RecordingID)
-	if err != nil || rec.ChannelKind != "deleted" || len(rec.Segments) != 1 {
+	if err != nil || !rec.ChannelDeleted || len(rec.Segments) != 1 {
 		t.Errorf("after channel deletion: %+v, %v", rec, err)
 	}
 }
@@ -1008,4 +1009,12 @@ func TestRetriedUploadKeepsDuration(t *testing.T) {
 	if len(list[0].Segments) != 1 || list[0].Segments[0].DurationMs != 2000 {
 		t.Fatalf("segments = %+v, want one of 2000 ms", list[0].Segments)
 	}
+}
+
+// keepAll is the default policy without the shortest-recording rule:
+// test calls last a second.
+func keepAll() settings.Policy {
+	p := settings.Defaults()
+	p.MinSpeechSeconds = 0
+	return p
 }

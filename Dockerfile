@@ -5,11 +5,12 @@ COPY go.mod go.sum ./
 RUN go mod download
 
 COPY . .
-RUN CGO_ENABLED=1 go build -o /vocala ./cmd/server/
+RUN CGO_ENABLED=1 go build -tags sqlite_fts5 -o /vocala ./cmd/server/
 
 FROM debian:bookworm-slim
 
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && \
+# ffmpeg mixes the participants' tracks of a recording into one file.
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates ffmpeg && \
     rm -rf /var/lib/apt/lists/*
 
 RUN useradd -r -s /bin/false vocala
