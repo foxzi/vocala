@@ -150,6 +150,20 @@ func TestPlatformUploadsPollsAndReadsText(t *testing.T) {
 	}
 }
 
+// A platform with phrases: they are used instead of the ~30 s pieces.
+func TestPlatformPrefersPhrases(t *testing.T) {
+	f := &fakePlatform{statuses: []string{"done"}, segments: `[{"start":0,"end":31.2,"text":"Весь кусок."}],
+		"phrases":[{"start":0.4,"end":3,"text":"Первая."},{"start":4,"end":9,"text":"Вторая."}]`}
+	p := newPlatform(t, serve(t, f), "")
+	phrases, err := transcribe(p, "segment-1.ogg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(phrases) != 2 || phrases[1].Start != 4 || phrases[1].Text != "Вторая." {
+		t.Fatalf("phrases = %+v", phrases)
+	}
+}
+
 func TestPlatformFailedJobIsAnAttempt(t *testing.T) {
 	f := &fakePlatform{statuses: []string{"failed"}}
 	p := newPlatform(t, serve(t, f), "")

@@ -37,8 +37,9 @@ var ErrUnsupported = errors.New("speech: file cannot be transcribed")
 // same job instead of uploading the file again, which would queue it
 // anew and count its minutes twice.
 //
-// The platform cuts audio into pieces of about 30 s and answers with one
-// phrase per piece: timestamps are coarser than speaches' own phrases.
+// The platform cuts audio into pieces of about 30 s. A platform with
+// nemoagent/platform#85 also returns Whisper's phrases inside them; an older
+// one only the pieces, whose timestamps are much coarser.
 type Platform struct {
 	base     string
 	key      string
@@ -242,12 +243,17 @@ func (p *Platform) text(ctx context.Context, id string) ([]Phrase, error) {
 	}
 	var out struct {
 		Segments []Phrase `json:"segments"`
+		Phrases  []Phrase `json:"phrases"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, fmt.Errorf("%w: decode text: %v", ErrUnavailable, err)
 	}
-	phrases := out.Segments[:0]
-	for _, ph := range out.Segments {
+	source := out.Phrases
+	if len(source) == 0 {
+		source = out.Segments // a platform without phrases, or a job from before them
+	}
+	phrases := source[:0]
+	for _, ph := range source {
 		if ph.Text = Clean(ph.Text); ph.Text != "" {
 			phrases = append(phrases, ph)
 		}

@@ -189,13 +189,13 @@ With Docker: set `VOCALA_STT_URL=http://whisper:8000` in `.env` and run `docker 
 
 **Through the platform instead.** With `transcription.backend: platform`, `url` set to the platform's API domain (e.g. `https://api.platforma.example`) and a platform API key in `VOCALA_STT_KEY`, Vocala needs no whisper of its own: each track goes to the platform's meeting transcription API (`POST /v1/audio/jobs`, platform ADR-0061), which recognizes it at low priority, behind its users' voice input. A service key from *Administration → Service keys* is the one to use; transcription is off for a new key until the admin turns it on and sets the daily minutes. Things to know:
 
-- Timestamps are coarser: the platform answers with one phrase per piece of about 30 s, so a back-and-forth inside half a minute is grouped by speaker.
+- Timestamps: a platform with nemoagent/platform#85 returns Whisper's phrases and Vocala uses them; an older one answers with one phrase per piece of about 30 s, so a back-and-forth inside half a minute is grouped by speaker.
 - The daily limit counts every participant's track: an hour-long call of four is four hours of audio.
 - The platform's queue is shared and slow (hours for a long call). A segment may wait up to 6 h + 4× its length.
 - The platform has no language detection: an empty language means `ru`; anything but a 2–3 letter code turns transcription off.
 - The audio goes to the platform over HTTPS; the platform keeps the text for 7 days.
 - A refused key, used-up daily limit or unreachable platform postpones transcripts without failing them; after the limit Vocala waits until midnight UTC. A running job is remembered (`<tmp>/transcripts/platform-jobs.json`), so a restart does not upload it again.
-- A track the platform will never take is skipped with a note in the transcript: WebM tracks of the WebSocket fallback (the platform cannot read their length), tracks over 4.5 hours (keep `recording.max_hours` at 4 or less) or longer than the key's whole daily limit.
+- A track the platform will never take is skipped with a note in the transcript: WebM tracks of the WebSocket fallback on a platform without nemoagent/platform#85 (it cannot read their length), tracks over 4.5 hours (keep `recording.max_hours` at 4 or less) or longer than the key's whole daily limit.
 
 ## Русский
 
@@ -290,10 +290,10 @@ SQLite создаётся автоматически при первом зап�
 
 **Через платформу.** С `transcription.backend: platform`, адресом API платформы в `url` (например `https://api.platforma.example`) и ключом API платформы в `VOCALA_STT_KEY` свой whisper не нужен: каждая дорожка уходит в API распознавания совещаний платформы (`POST /v1/audio/jobs`, ADR-0061 платформы), где распознаётся с низким приоритетом, после голосового ввода её пользователей. Нужен служебный ключ («Администрирование → Служебные ключи»); у нового ключа распознавание выключено, пока администратор его не включит и не задаст минуты в сутки. Что учесть:
 
-- Время грубее: платформа отдаёт по фразе на кусок около 30 секунд, поэтому обмен репликами внутри полуминуты группируется по говорящим.
+- Время: платформа с nemoagent/platform#85 отдаёт фразы whisper, и Vocala берёт их; старая — по фразе на кусок около 30 секунд, тогда обмен репликами внутри полуминуты группируется по говорящим.
 - Суточный предел считает дорожку каждого участника: час звонка на четверых — четыре часа звука.
 - Очередь платформы общая и медленная (длинный звонок — часы). Сегмент ждёт до 6 ч + 4× его длины.
 - Определять язык платформа не умеет: пустой язык — `ru`; не код из 2–3 букв — распознавание выключается.
 - Звук уходит на платформу по HTTPS; текст платформа хранит 7 дней.
 - Отказ ключа, исчерпанный предел или недоступная платформа откладывают расшифровку, а не проваливают её; после предела Vocala ждёт полуночи по UTC. Идущее задание запоминается (`<tmp>/transcripts/platform-jobs.json`), перезапуск не выгружает его заново.
-- Дорожка, которую платформа не возьмёт никогда, пропускается с пометкой в расшифровке: WebM запасного пути через WebSocket (платформа не может прочитать их длину), дорожки длиннее 4,5 часа (держите `recording.max_hours` не больше 4) или длиннее всего суточного предела ключа.
+- Дорожка, которую платформа не возьмёт никогда, пропускается с пометкой в расшифровке: WebM запасного пути через WebSocket на платформе без nemoagent/platform#85 (она не может прочитать их длину), дорожки длиннее 4,5 часа (держите `recording.max_hours` не больше 4) или длиннее всего суточного предела ключа.
