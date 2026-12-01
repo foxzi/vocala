@@ -9,13 +9,59 @@ import (
 )
 
 type Config struct {
-	Server   ServerConfig   `yaml:"server"`
-	Database DatabaseConfig `yaml:"database"`
-	WebRTC   WebRTCConfig   `yaml:"webrtc"`
-	TURN     TURNConfig     `yaml:"turn"`
-	Auth     AuthConfig     `yaml:"auth"`
-	OAuth    OAuthConfig    `yaml:"oauth"`
-	Security SecurityConfig `yaml:"security"`
+	Server        ServerConfig        `yaml:"server"`
+	Database      DatabaseConfig      `yaml:"database"`
+	WebRTC        WebRTCConfig        `yaml:"webrtc"`
+	TURN          TURNConfig          `yaml:"turn"`
+	Auth          AuthConfig          `yaml:"auth"`
+	OAuth         OAuthConfig         `yaml:"oauth"`
+	Security      SecurityConfig      `yaml:"security"`
+	Storage       StorageConfig       `yaml:"storage"`
+	Recording     RecordingConfig     `yaml:"recording"`
+	Transcription TranscriptionConfig `yaml:"transcription"`
+}
+
+// TranscriptionConfig points to the speech service: a self-hosted,
+// OpenAI-compatible one (speaches), or the platform's meeting
+// transcription API. An empty URL turns transcription off.
+type TranscriptionConfig struct {
+	Backend  string `yaml:"backend"`  // "speaches" (default) or "platform"
+	URL      string `yaml:"url"`      // speaches: http://whisper:8000; platform: its API domain
+	Model    string `yaml:"model"`    // speaches: Hugging Face model id
+	Key      string `yaml:"key"`      // platform: its API key; better as VOCALA_STT_KEY
+	Language string `yaml:"language"` // ISO 639-1; empty = autodetect (speaches) or ru (platform)
+}
+
+// StorageConfig selects where finished files (recordings) are kept.
+type StorageConfig struct {
+	Backend string             `yaml:"backend"` // "local" or "s3"
+	Local   LocalStorageConfig `yaml:"local"`
+	S3      S3StorageConfig    `yaml:"s3"`
+}
+
+// S3StorageConfig points to a bucket in any S3-compatible storage. Keys are
+// better passed as VOCALA_S3_ACCESS_KEY / VOCALA_S3_SECRET_KEY than kept in
+// the file.
+type S3StorageConfig struct {
+	Endpoint  string `yaml:"endpoint"` // host[:port], no scheme
+	Region    string `yaml:"region"`
+	Bucket    string `yaml:"bucket"`
+	Prefix    string `yaml:"prefix"`
+	AccessKey string `yaml:"access_key"`
+	SecretKey string `yaml:"secret_key"`
+	Insecure  bool   `yaml:"insecure"` // plain HTTP
+}
+
+type LocalStorageConfig struct {
+	Dir string `yaml:"dir"` // empty = <directory of database.path>/storage
+}
+
+// RecordingConfig controls server-side call recording.
+type RecordingConfig struct {
+	Enabled       bool   `yaml:"enabled"`
+	TmpDir        string `yaml:"tmp_dir"`        // files being written; default <storage.local.dir>/tmp
+	MaxHours      int    `yaml:"max_hours"`      // stop a forgotten recording; 0 = no limit
+	RetentionDays int    `yaml:"retention_days"` // 0 = keep forever
 }
 
 type ServerConfig struct {
@@ -102,6 +148,21 @@ func Default() *Config {
 			Port:    3478,
 			TLSPort: 5349,
 		},
+		Storage: StorageConfig{
+			Backend: "local",
+			S3:      S3StorageConfig{Prefix: "vocala/"},
+		},
+		Recording: RecordingConfig{
+			// Off until the admin turns it on: recording people's
+			// voices is a decision for the server's owner.
+			Enabled:       false,
+			MaxHours:      4,
+			RetentionDays: 30,
+		},
+		Transcription: TranscriptionConfig{
+			Model:    "Systran/faster-whisper-medium",
+			Language: "ru",
+		},
 		Auth: AuthConfig{
 			SessionDays:         30,
 			MinPassword:         8,
@@ -159,6 +220,49 @@ func envOverrides(cfg *Config) {
 	}
 	if v := os.Getenv("VOCALA_COOKIE_SECURE"); v == "true" || v == "1" {
 		cfg.Auth.CookieSecure = true
+	}
+	if v := os.Getenv("VOCALA_STT_URL"); v != "" {
+		cfg.Transcription.URL = v
+	}
+	if v := os.Getenv("VOCALA_STT_MODEL"); v != "" {
+		cfg.Transcription.Model = v
+	}
+	if v := os.Getenv("VOCALA_STT_BACKEND"); v != "" {
+		cfg.Transcription.Backend = v
+	}
+	if v := os.Getenv("VOCALA_STT_KEY"); v != "" {
+		cfg.Transcription.Key = v
+	}
+	if v, ok := os.LookupEnv("VOCALA_STT_LANGUAGE"); ok {
+		cfg.Transcription.Language = v
+	}
+	if v := os.Getenv("VOCALA_STORAGE_BACKEND"); v != "" {
+		cfg.Storage.Backend = v
+	}
+	for env, dst := range map[string]*string{
+		"VOCALA_S3_ENDPOINT":   &cfg.Storage.S3.Endpoint,
+		"VOCALA_S3_REGION":     &cfg.Storage.S3.Region,
+		"VOCALA_S3_BUCKET":     &cfg.Storage.S3.Bucket,
+		"VOCALA_S3_PREFIX":     &cfg.Storage.S3.Prefix,
+		"VOCALA_S3_ACCESS_KEY": &cfg.Storage.S3.AccessKey,
+		"VOCALA_S3_SECRET_KEY": &cfg.Storage.S3.SecretKey,
+	} {
+		if v := os.Getenv(env); v != "" {
+			*dst = v
+		}
+	}
+	if v := os.Getenv("VOCALA_S3_INSECURE"); v == "true" || v == "1" {
+		cfg.Storage.S3.Insecure = true
+	} else if v == "false" || v == "0" {
+		cfg.Storage.S3.Insecure = false
+	}
+	if v := os.Getenv("VOCALA_STORAGE_DIR"); v != "" {
+		cfg.Storage.Local.Dir = v
+	}
+	if v := os.Getenv("VOCALA_RECORDING"); v == "false" || v == "0" {
+		cfg.Recording.Enabled = false
+	} else if v == "true" || v == "1" {
+		cfg.Recording.Enabled = true
 	}
 	if v := os.Getenv("VOCALA_REGISTRATION"); v == "false" || v == "0" {
 		cfg.Auth.RegistrationEnabled = false

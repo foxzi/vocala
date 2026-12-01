@@ -1,6 +1,7 @@
 package signaling
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"github.com/foxzi/vocala/internal/logger"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/foxzi/vocala/internal/auth"
@@ -65,7 +67,7 @@ type Client struct {
 	Send           chan []byte // text JSON messages
 	SendPriority   chan []byte // critical signaling messages (offer/answer/ICE) — must not be dropped
 	SendMedia      chan []byte // binary media frames
-	IsWSMedia      bool        // true if this client uses WS media transport (mobile)
+	wsMedia        atomic.Bool // this client sends audio over WS instead of WebRTC (mobile fallback)
 	IsGuest        bool
 	GuestChannelID int64 // if guest, restrict to this channel only
 }
@@ -428,7 +430,7 @@ func HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 		if chID := channel.Leave(client.UserID); chID > 0 {
 			cleanupWebRTC(chID, client.UserID)
 			clearPreviewIfSharer(chID, client.UserID)
-			broadcastChannelUpdate(chID)
+			channelUsersChanged(chID)
 			broadcastPresence()
 		}
 	}
@@ -503,7 +505,7 @@ func (c *Client) readPump() {
 		if chID > 0 {
 			cleanupWebRTC(chID, c.UserID)
 			clearPreviewIfSharer(chID, c.UserID)
-			broadcastChannelUpdate(chID)
+			channelUsersChanged(chID)
 		}
 		broadcastPresence()
 	}()
@@ -523,6 +525,13 @@ func (c *Client) readPump() {
 		}
 
 		if !wsLimiter.Allow() {
+			// A recorded WebM stream cannot skip bytes, nor miss the
+			// announcement of a new stream: its chunks would be appended to
+			// the previous stream's file.
+			if msgType == websocket.BinaryMessage && len(raw) > 0 && raw[0] == 0x01 ||
+				msgType == websocket.TextMessage && bytes.Contains(raw, []byte(`"ws_media_stream"`)) {
+				mediaChunkLost(c)
+			}
 			continue // drop message silently
 		}
 
@@ -552,6 +561,10 @@ func handleBinaryMedia(c *Client, raw []byte) {
 	chID := channel.GetUserChannel(c.UserID)
 	if chID == 0 {
 		return
+	}
+
+	if raw[0] == 0x01 {
+		recordMediaChunk(c, chID, raw[1:])
 	}
 
 	// Build relay frame: [1 byte type][8 bytes userID][payload]
@@ -635,10 +648,12 @@ func handleMessage(c *Client, msg Message) {
 		channel.Join(p.ChannelID, c.UserID, c.Username)
 
 		if oldCh > 0 {
-			broadcastChannelUpdate(oldCh)
+			channelUsersChanged(oldCh)
 		}
 		broadcastChannelUpdate(p.ChannelID)
 		broadcastPresence()
+
+		sendRecordingState(c.UserID, p.ChannelID)
 
 		// Send current screen preview to the joining user if one exists
 		previewMu.RLock()
@@ -710,7 +725,7 @@ func handleMessage(c *Client, msg Message) {
 		if chID > 0 {
 			cleanupWebRTC(chID, c.UserID)
 			clearPreviewIfSharer(chID, c.UserID)
-			broadcastChannelUpdate(chID)
+			channelUsersChanged(chID)
 		}
 		broadcastPresence()
 
@@ -902,9 +917,23 @@ func handleMessage(c *Client, msg Message) {
 			logger.Info("signaling: user %d media_track stream=%q kind=%q", c.UserID, p.StreamID, p.Kind)
 		}
 
+	case "recording_start":
+		handleRecordingStart(c)
+
+	case "recording_stop":
+		handleRecordingStop(c)
+
 	case "ws_media_mode":
-		c.IsWSMedia = true
+		c.wsMedia.Store(true)
 		logger.Debug("signaling: user %d switched to WS media transport", c.UserID)
+
+	case "ws_media_stream":
+		var p struct {
+			MIME string `json:"mime"`
+		}
+		if err := json.Unmarshal(msg.Payload, &p); err == nil {
+			startMediaStream(c, p.MIME)
+		}
 
 	case "chat_message":
 		var p struct {
@@ -1422,7 +1451,10 @@ func handleMessage(c *Client, msg Message) {
 	}
 }
 
+// cleanupWebRTC ends a user's media in a call they are leaving: their SFU
+// peer and their WebSocket audio file, if the call is being recorded.
 func cleanupWebRTC(channelID int64, userID int64) {
+	endMediaStream(channelID, userID)
 	sfu := rtc.GetSFU(channelID)
 	if sfu == nil {
 		return
@@ -1477,7 +1509,7 @@ func KickFromChannel(channelID, userID int64) {
 		channel.Leave(userID)
 		cleanupWebRTC(channelID, userID)
 		clearPreviewIfSharer(channelID, userID)
-		broadcastChannelUpdate(channelID)
+		channelUsersChanged(channelID)
 		broadcastPresence()
 	}
 	msg, _ := json.Marshal(map[string]any{
