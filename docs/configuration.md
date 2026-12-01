@@ -44,20 +44,30 @@ security:
   allowed_origins: []       # Empty = same-origin only
 
 storage:
-  backend: "local"          # only "local" for now; S3 is planned
+  backend: "local"          # "local" or "s3"
   local:
     dir: ""                 # empty = "storage" next to the database file
+  s3:                       # any S3-compatible storage; the bucket must exist
+    endpoint: ""            # host[:port], no scheme
+    region: ""
+    bucket: ""
+    prefix: "vocala/"
+    access_key: ""          # prefer VOCALA_S3_ACCESS_KEY
+    secret_key: ""          # prefer VOCALA_S3_SECRET_KEY
+    insecure: false         # plain HTTP
 
 recording:
-  enabled: true             # server-side call recording
+  enabled: false            # server-side call recording, off by default
   tmp_dir: ""               # files being written; default <storage dir>/tmp
   max_hours: 4              # stop a forgotten recording (0 = no limit)
   retention_days: 30        # delete older recordings (0 = keep forever)
 
 transcription:
+  backend: "speaches"       # speaches (own whisper) or platform
   url: ""                   # speech service, e.g. http://whisper:8000; empty = off
-  model: "Systran/faster-whisper-medium"
-  language: "ru"            # empty = detect
+  model: "Systran/faster-whisper-medium"  # speaches only
+  key: ""                   # platform only; better VOCALA_STT_KEY
+  language: "ru"            # empty = detect (speaches) or ru (platform)
 ```
 
 ### Environment Variables
@@ -74,14 +84,20 @@ Env vars override YAML settings:
 | `VOCALA_COOKIE_SECURE` | `false` | Set `true` or `1` for HTTPS |
 | `VOCALA_REGISTRATION` | `true` | Set `false` or `0` to disable public registration |
 | `VOCALA_STORAGE_DIR` | *(next to the DB)* | Directory for recordings |
-| `VOCALA_RECORDING` | `true` | Set `false` or `0` to disable call recording |
-| `VOCALA_STT_URL` | *(disabled)* | Speech service for transcripts, e.g. `http://whisper:8000` |
+| `VOCALA_STORAGE_BACKEND` | `local` | `local` or `s3` |
+| `VOCALA_S3_ENDPOINT`, `VOCALA_S3_BUCKET`, `VOCALA_S3_PREFIX`, `VOCALA_S3_REGION` | | S3 location |
+| `VOCALA_S3_ACCESS_KEY`, `VOCALA_S3_SECRET_KEY` | | S3 keys |
+| `VOCALA_S3_INSECURE` | `false` | `true` for plain HTTP |
+| `VOCALA_RECORDING` | `false` | Set `true` or `1` to enable call recording |
+| `VOCALA_STT_URL` | *(disabled)* | Speech service for transcripts, e.g. `http://whisper:8000`, or the platform's API domain |
 | `VOCALA_STT_MODEL` | `Systran/faster-whisper-medium` | Whisper model |
 | `VOCALA_STT_LANGUAGE` | `ru` | Speech language; empty = detect |
+| `VOCALA_STT_BACKEND` | `speaches` | `speaches` (own whisper) or `platform` (the platform's transcription API) |
+| `VOCALA_STT_KEY` | | Platform API key (`platform` backend) |
 
 ### Call Recording
 
-Any participant can start recording a call with the record button; everyone in the call sees a "REC" indicator, and people who join later are told the call is being recorded. The server writes each participant's audio to its own Ogg/Opus file without re-encoding. Recording stops when someone presses the button again, when the last participant leaves, or after `max_hours`. Channel members find recordings under **Recordings** in the channel header. Design: [ADR-0001](adr/0001-recording-and-transcription.md).
+Recording is off by default: turn it on with `recording.enabled: true` or `VOCALA_RECORDING=true`. Then any participant can start recording a call with the record button; everyone in the call sees a "REC" indicator, and people who join later are told the call is being recorded. The server writes each participant's audio to its own Ogg/Opus file without re-encoding. Recording stops when someone presses the button again, when the channel has stayed empty for a minute (whoever comes back sooner, e.g. after a page reload, continues the same recording), or after `max_hours`. Channel members find recordings under **Recordings** in the channel header. Everyone who started a recording or has a track in it also finds it under **My recordings** (the button next to Settings), in any channel; this keeps recordings of group calls reachable after their channel is removed. Admins can see every recording, direct calls included, and switch My recordings to **All**. If the server cannot write a participant's file (e.g. a full disk), it tries again 10 seconds later (a WebSocket-audio client is asked to restart its recorder then); the audio in between is lost. Design: [ADR-0001](adr/0001-recording-and-transcription.md).
 
 Regular Android calls use WebRTC like everyone else. An Android client that joined without a microphone and turned it on later sends audio over WebSocket as MediaRecorder chunks instead; that audio is stored as WebM as it arrives (the browser player shows no total length for these files). When a recording starts, the server asks these clients to restart their recorder, because only the start of a stream carries the container header; the client announces each new stream (`ws_media_stream`) before its first chunk.
 
@@ -159,11 +175,27 @@ SQLite database is created automatically on first run. WAL mode is enabled for c
 
 ---
 
+### Storage
+
+Recordings and transcripts go to `storage.backend`: a local directory (default) or any S3-compatible storage — AWS S3, Yandex Object Storage, Selectel, MinIO, SeaweedFS, Garage. The bucket must exist; Vocala checks it at startup. A missing bucket or wrong keys turn recording off with an error in the log, while calls keep working; a storage that does not answer yet (still starting) only gives a warning, and uploads are retried. Files being recorded are written to the local disk first (`recording.tmp_dir`) and uploaded when a participant's track ends. If the storage is down at that moment, the upload is retried for a few minutes; after that the recording is marked failed, the file stays on disk and is uploaded again every 10 minutes until it succeeds. Playback reads the object with range requests, so seeking works. The default prefix is `vocala/`; an endpoint given as a URL (`https://…`) is accepted.
+
+Switching the backend does not move existing recordings: they stay in the old place, still listed, but their audio and transcripts answer 404 until retention removes their rows. Copy them to the new storage under the same keys (`recordings/<id>/...`) if you need them.
+
 ### Transcripts
 
 With `transcription.url` set, every finished recording is transcribed by a self-hosted speech service — [speaches](https://github.com/speaches-ai/speaches) with faster-whisper on the CPU, the same setup as our platform. Each participant's track is recognized separately, so the transcript knows who spoke; the lines are laid out on the call's timeline (`[00:01:23] Ivan: …`). One recording at a time, in the background; when it is done, the channel chat gets a notice and **Recordings** shows the text and a `.md` download.
 
 With Docker: set `VOCALA_STT_URL=http://whisper:8000` in `.env` and run `docker compose --profile stt up -d`. The `whisper` service needs up to 4 CPUs and 4 GB of RAM and downloads the model (1.5 GB for medium) from Hugging Face on first start. Audio does not leave your network.
+
+**Through the platform instead.** With `transcription.backend: platform`, `url` set to the platform's API domain (e.g. `https://api.platforma.example`) and a platform API key in `VOCALA_STT_KEY`, Vocala needs no whisper of its own: each track goes to the platform's meeting transcription API (`POST /v1/audio/jobs`, platform ADR-0061), which recognizes it at low priority, behind its users' voice input. A service key from *Administration → Service keys* is the one to use; transcription is off for a new key until the admin turns it on and sets the daily minutes. Things to know:
+
+- Timestamps: a platform with nemoagent/platform#85 returns Whisper's phrases and Vocala uses them; an older one answers with one phrase per piece of about 30 s, so a back-and-forth inside half a minute is grouped by speaker.
+- The daily limit counts every participant's track: an hour-long call of four is four hours of audio.
+- The platform's queue is shared and slow (hours for a long call). A segment may wait up to 6 h + 4× its length.
+- The platform has no language detection: an empty language means `ru`; anything but a 2–3 letter code turns transcription off.
+- The audio goes to the platform over HTTPS; the platform keeps the text for 7 days.
+- A refused key, used-up daily limit or unreachable platform postpones transcripts without failing them; after the limit Vocala waits until midnight UTC. A running job is remembered (`<tmp>/transcripts/platform-jobs.json`), so a restart does not upload it again.
+- A track the platform will never take is skipped with a note in the transcript: WebM tracks of the WebSocket fallback on a platform without nemoagent/platform#85 (it cannot read their length), tracks over 4.5 hours (keep `recording.max_hours` at 4 or less) or longer than the key's whole daily limit.
 
 ## Русский
 
@@ -179,8 +211,8 @@ Vocala настраивается через файл `config.yaml` и/или п
 - `turn` -- встроенный TURN/TURNS сервер, TLS-настройки
 - `auth` -- длина сессий, минимальная длина пароля, secure cookie, rate limit
 - `security` -- разрешённые origins для WebSocket
-- `storage` -- где хранятся записи: `local.dir` (по умолчанию `storage` рядом с файлом БД); S3 — позже
-- `recording` -- запись звонков: `enabled`, `max_hours` (предел длины записи), `retention_days` (срок хранения, 0 = вечно)
+- `storage` -- где хранятся записи: `backend` (`local` или `s3`), `local.dir` (по умолчанию `storage` рядом с файлом БД), `s3.*`
+- `recording` -- запись звонков: `enabled` (по умолчанию выключена), `max_hours` (предел длины записи), `retention_days` (срок хранения, 0 = вечно)
 
 ### Переменные окружения
 
@@ -194,14 +226,20 @@ Vocala настраивается через файл `config.yaml` и/или п
 | `VOCALA_COOKIE_SECURE` | `false` | `true` или `1` для HTTPS |
 | `VOCALA_REGISTRATION` | `true` | `false` или `0`, чтобы отключить публичную регистрацию |
 | `VOCALA_STORAGE_DIR` | *(рядом с БД)* | Каталог для записей |
-| `VOCALA_RECORDING` | `true` | `false` или `0`, чтобы выключить запись звонков |
-| `VOCALA_STT_URL` | *(выключено)* | Сервис распознавания для расшифровок, например `http://whisper:8000` |
+| `VOCALA_STORAGE_BACKEND` | `local` | `local` или `s3` |
+| `VOCALA_S3_ENDPOINT`, `VOCALA_S3_BUCKET`, `VOCALA_S3_PREFIX`, `VOCALA_S3_REGION` | | Где лежат записи в S3 |
+| `VOCALA_S3_ACCESS_KEY`, `VOCALA_S3_SECRET_KEY` | | Ключи S3 |
+| `VOCALA_S3_INSECURE` | `false` | `true` — обычный HTTP |
+| `VOCALA_RECORDING` | `false` | `true` или `1`, чтобы включить запись звонков |
+| `VOCALA_STT_URL` | *(выключено)* | Сервис распознавания для расшифровок, например `http://whisper:8000`, или домен API платформы |
 | `VOCALA_STT_MODEL` | `Systran/faster-whisper-medium` | Модель Whisper |
 | `VOCALA_STT_LANGUAGE` | `ru` | Язык речи; пусто — определять |
+| `VOCALA_STT_BACKEND` | `speaches` | `speaches` (свой whisper) или `platform` (API распознавания платформы) |
+| `VOCALA_STT_KEY` | | Ключ API платформы (вариант `platform`) |
 
 ### Запись звонков
 
-Запись включает любой участник кнопкой записи; у всех в звонке горит индикатор «REC», а вошедшим позже сообщается, что идёт запись. Сервер пишет звук каждого участника в свой файл Ogg/Opus без перекодирования. Запись останавливается кнопкой, когда звонок покинул последний участник, или через `max_hours`. Записи канала — кнопка **Recordings** в шапке канала. Решение — [ADR-0001](adr/0001-recording-and-transcription.md).
+По умолчанию запись выключена: включите её через `recording.enabled: true` или `VOCALA_RECORDING=true`. Тогда запись включает любой участник кнопкой записи; у всех в звонке горит индикатор «REC», а вошедшим позже сообщается, что идёт запись. Сервер пишет звук каждого участника в свой файл Ogg/Opus без перекодирования. Запись останавливается кнопкой, когда канал пустует минуту (кто вернулся раньше, например после перезагрузки страницы, продолжает ту же запись), или через `max_hours`. Записи канала — кнопка **Recordings** в шапке канала. Кто запустил запись или есть в ней со своей дорожкой, найдёт её и в **My recordings** (кнопка рядом с настройками), в любом канале; так записи групповых звонков остаются доступны после удаления их канала. Админ видит все записи, включая личные звонки, и может переключить My recordings на **All**. Если сервер не может записать файл участника (например, кончился диск), он пробует снова через 10 секунд (клиента со звуком через WebSocket в этот момент просят перезапустить запись); звук в промежутке теряется. Решение — [ADR-0001](adr/0001-recording-and-transcription.md).
 
 Обычные звонки с Android идут через WebRTC, как у всех. Если Android-клиент вошёл без микрофона и включил его позже, звук идёт кусками MediaRecorder по WebSocket; он сохраняется в WebM как есть (у таких файлов проигрыватель не показывает общую длину). При старте записи сервер просит такие клиенты перезапустить MediaRecorder: заголовок контейнера есть только в начале потока; о каждом новом потоке клиент сообщает (`ws_media_stream`) перед его первым куском.
 
@@ -238,8 +276,24 @@ SQLite создаётся автоматически при первом зап�
 - Токены -- 64-символьные hex-строки (32 байта энтропии)
 - Guest-сессии используют отдельную временную cookie, привязаны к одному каналу и создаются из ссылок `/guest/{token}`
 
+### Хранилище
+
+Записи и расшифровки лежат там, где указывает `storage.backend`: в локальном каталоге (по умолчанию) или в любом S3-совместимом хранилище — AWS S3, Yandex Object Storage, Selectel, MinIO, SeaweedFS, Garage. Бакет должен существовать; Vocala проверяет его при старте. Нет бакета или неверные ключи — запись выключается с ошибкой в логе, а звонки работают; хранилище, которое ещё не отвечает (стартует), даёт только предупреждение, и выгрузки повторяются. Пока идёт запись, файлы пишутся на локальный диск (`recording.tmp_dir`) и выгружаются, когда заканчивается дорожка участника. Если хранилище в этот момент недоступно, выгрузка повторяется несколько минут; не вышло — запись помечается как сбойная, файл остаётся на диске и догружается раз в 10 минут, пока не получится. Воспроизведение читает объект запросами с Range, поэтому перемотка работает. Префикс по умолчанию — `vocala/`; endpoint можно указать и как URL (`https://…`).
+
+Смена хранилища не переносит старые записи: они остаются на прежнем месте, и проиграть их нельзя, пока строки не удалит срок хранения. Если они нужны — скопируйте их в новое хранилище под теми же ключами (`recordings/<id>/...`).
+
 ### Расшифровки
 
 Если задан `transcription.url`, каждая законченная запись расшифровывается своим сервисом распознавания — [speaches](https://github.com/speaches-ai/speaches) с faster-whisper на процессоре, как в нашей платформе. Дорожка каждого участника распознаётся отдельно, поэтому расшифровка знает, кто говорил; строки раскладываются по времени звонка (`[00:01:23] Иван: …`). По одной записи, в фоне; по готовности в чат канала приходит сообщение, а в **Recordings** — текст и скачивание `.md`.
 
 В Docker: `VOCALA_STT_URL=http://whisper:8000` в `.env` и `docker compose --profile stt up -d`. Сервису `whisper` нужно до 4 процессоров и 4 ГБ памяти; модель (1,5 ГБ для medium) скачивается с Hugging Face при первом запуске. Звук не покидает вашу сеть.
+
+**Через платформу.** С `transcription.backend: platform`, адресом API платформы в `url` (например `https://api.platforma.example`) и ключом API платформы в `VOCALA_STT_KEY` свой whisper не нужен: каждая дорожка уходит в API распознавания совещаний платформы (`POST /v1/audio/jobs`, ADR-0061 платформы), где распознаётся с низким приоритетом, после голосового ввода её пользователей. Нужен служебный ключ («Администрирование → Служебные ключи»); у нового ключа распознавание выключено, пока администратор его не включит и не задаст минуты в сутки. Что учесть:
+
+- Время: платформа с nemoagent/platform#85 отдаёт фразы whisper, и Vocala берёт их; старая — по фразе на кусок около 30 секунд, тогда обмен репликами внутри полуминуты группируется по говорящим.
+- Суточный предел считает дорожку каждого участника: час звонка на четверых — четыре часа звука.
+- Очередь платформы общая и медленная (длинный звонок — часы). Сегмент ждёт до 6 ч + 4× его длины.
+- Определять язык платформа не умеет: пустой язык — `ru`; не код из 2–3 букв — распознавание выключается.
+- Звук уходит на платформу по HTTPS; текст платформа хранит 7 дней.
+- Отказ ключа, исчерпанный предел или недоступная платформа откладывают расшифровку, а не проваливают её; после предела Vocala ждёт полуночи по UTC. Идущее задание запоминается (`<tmp>/transcripts/platform-jobs.json`), перезапуск не выгружает его заново.
+- Дорожка, которую платформа не возьмёт никогда, пропускается с пометкой в расшифровке: WebM запасного пути через WebSocket на платформе без nemoagent/platform#85 (она не может прочитать их длину), дорожки длиннее 4,5 часа (держите `recording.max_hours` не больше 4) или длиннее всего суточного предела ключа.

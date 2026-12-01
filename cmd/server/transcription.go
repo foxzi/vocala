@@ -29,7 +29,11 @@ var stopTranscription = func() {}
 // the speech service. Call it before RecoverInterrupted, so recovered
 // recordings are queued too.
 func setupTranscription(m *recording.Manager, tmpDir string) {
-	stt := speech.New(cfg.Transcription.URL, cfg.Transcription.Model, cfg.Transcription.Language)
+	stt, via, err := speechService(filepath.Join(tmpDir, "transcripts", "platform-jobs.json"))
+	if err != nil {
+		logger.Error("transcription: disabled, %v", err)
+		return
+	}
 	if stt == nil {
 		logger.Info("transcription: disabled (no transcription.url)")
 		return
@@ -42,6 +46,11 @@ func setupTranscription(m *recording.Manager, tmpDir string) {
 	w.OnReady(func(r recording.Recording) {
 		// No clock time here: the server's time zone (UTC in Docker) is not
 		// the readers'.
+		// Checked now: a long call takes longer to transcribe than a group
+		// call's channel lives.
+		if _, err := channel.GetByID(r.ChannelID); err != nil {
+			return // gone; the participants find it in My recordings
+		}
 		signaling.PostSystemMessage(r.ChannelID, fmt.Sprintf("📝 Transcript of the recording started by %s is ready — see Recordings", r.StartedBy))
 	})
 	m.OnRecorded(func(_ int64, recordingID int64) {
@@ -55,10 +64,42 @@ func setupTranscription(m *recording.Manager, tmpDir string) {
 	go stt.Prepare(ctx)
 	go w.Run(ctx)
 	transcriber = w
-	logger.Info("transcription: enabled, model %s via %s", cfg.Transcription.Model, cfg.Transcription.URL)
+	logger.Info("transcription: enabled, %s", via)
 }
 
-// recordingForMember returns the recording if the user may see it.
+// speechClient is a speech service the worker can use.
+type speechClient interface {
+	transcription.Transcriber
+	Prepare(ctx context.Context)
+}
+
+// speechService picks the configured speech service; nil without a URL.
+// stateFile keeps the platform's running jobs across restarts.
+func speechService(stateFile string) (speechClient, string, error) {
+	t := cfg.Transcription
+	switch t.Backend {
+	case "", "speaches":
+		if c := speech.New(t.URL, t.Model, t.Language); c != nil {
+			return c, fmt.Sprintf("model %s via %s", t.Model, t.URL), nil
+		}
+	case "platform":
+		if t.URL != "" && t.Key == "" {
+			return nil, "", errors.New("transcription.backend platform needs transcription.key (VOCALA_STT_KEY)")
+		}
+		if !speech.ValidPlatformLanguage(t.Language) {
+			return nil, "", fmt.Errorf("transcription.language %q: the platform takes a 2-3 letter code such as ru, or empty", t.Language)
+		}
+		if c := speech.NewPlatform(t.URL, t.Key, t.Language, stateFile); c != nil {
+			return c, "platform at " + t.URL, nil
+		}
+	default:
+		return nil, "", fmt.Errorf("unknown transcription.backend %q (speaches or platform)", t.Backend)
+	}
+	return nil, "", nil
+}
+
+// recordingForMember returns the recording if the user may see it
+// (canSeeRecording).
 func recordingForMember(w http.ResponseWriter, r *http.Request) (recording.Recording, bool) {
 	if recorder == nil {
 		http.NotFound(w, r)
@@ -80,7 +121,11 @@ func recordingForMember(w http.ResponseWriter, r *http.Request) (recording.Recor
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return rec, false
 	}
-	if !channel.CanJoin(rec.ChannelID, user.ID, user.IsAdmin) {
+	if ok, err := canSeeRecording(user, rec.ID, rec.ChannelID); err != nil {
+		logger.Error("recording access: %v", err)
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return rec, false
+	} else if !ok {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return rec, false
 	}
@@ -140,7 +185,7 @@ func handleRecordingTranscribe(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !queued {
-		http.Error(w, "already queued or still recording", http.StatusConflict)
+		http.Error(w, "already queued, still recording or not fully saved", http.StatusConflict)
 		return
 	}
 	w.WriteHeader(http.StatusAccepted)
