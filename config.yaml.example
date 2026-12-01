@@ -66,13 +66,33 @@ security:
 
 # Where finished files (call recordings) are kept.
 storage:
-  backend: "local"          # only "local" for now; S3 is planned
+  backend: "local"          # "local" or "s3" (VOCALA_STORAGE_BACKEND)
   local:
     dir: ""                 # VOCALA_STORAGE_DIR; empty = "storage" next to the database file
+  s3:                       # any S3-compatible storage; the bucket must exist
+    endpoint: ""            # host[:port] without scheme, e.g. storage.yandexcloud.net
+    region: ""              # empty for most non-AWS services
+    bucket: ""
+    prefix: "vocala/"       # folder inside the bucket
+    access_key: ""          # better: VOCALA_S3_ACCESS_KEY
+    secret_key: ""          # better: VOCALA_S3_SECRET_KEY
+    insecure: false         # true = plain HTTP (storage on the local network)
 
 # Server-side call recording: one Ogg/Opus file per participant.
 recording:
-  enabled: true             # VOCALA_RECORDING=false disables it
+  enabled: false            # off by default; VOCALA_RECORDING=true enables it
   tmp_dir: ""               # files being written; default <storage.local.dir>/tmp
   max_hours: 4              # stop a forgotten recording (0 = no limit)
   retention_days: 30        # delete older recordings (0 = keep forever)
+
+# Transcripts of recordings by a self-hosted speech service (speaches /
+# faster-whisper, see the `whisper` service in docker-compose.yaml).
+# Audio does not leave your network. Empty url = no transcripts.
+# With backend "platform" the platform's transcription API does the work
+# instead (url = its API domain, key in VOCALA_STT_KEY); no whisper here.
+transcription:
+  backend: "speaches"       # VOCALA_STT_BACKEND: speaches or platform
+  url: ""                   # VOCALA_STT_URL, e.g. http://whisper:8000
+  model: "Systran/faster-whisper-medium"  # VOCALA_STT_MODEL; small is faster, less accurate
+  key: ""                   # VOCALA_STT_KEY, platform only; keep it in the environment
+  language: "ru"            # VOCALA_STT_LANGUAGE; empty = detect (platform: ru)

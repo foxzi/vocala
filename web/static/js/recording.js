@@ -49,15 +49,21 @@ async function toggleRecording() {
         return;
     }
     const ok = await confirmModal(
-        `Start recording this call?\nEveryone in the call will see that it is being recorded. The recording is available to the channel members${recordingKeptFor()}.`,
+        `Start recording this call?\nEveryone in the call will see that it is being recorded. The recording is available to the channel members and to everyone who speaks in it${recordingKeptFor()}.`,
         { okText: 'Start recording' });
     if (ok) sendWS({ type: 'recording_start' });
 }
+
+// Recordings this client saw stop; ids only grow, so a set is enough.
+const stoppedRecordings = new Set();
 
 // The server sends recording_state when a recording starts or stops, and
 // to every participant who joins the call.
 function handleRecordingState(msg) {
     if (msg.channel_id !== activeCallChannelID) return;
+    // The "started" of a recording can arrive after its own "stopped".
+    if (msg.active && stoppedRecordings.has(msg.recording_id)) return;
+    if (!msg.active && msg.recording_id) stoppedRecordings.add(msg.recording_id);
     // A "stopped" of an earlier recording can arrive after the next one
     // started; it must not hide the indicator of the running one.
     if (!msg.active && msg.recording_id && recordingState.active &&
@@ -145,7 +151,28 @@ function formatRecordingDuration(ms) {
 
 // --- Recordings list ---
 
+async function refreshRecordings(body) {
+    if (!document.body.contains(body)) return; // modal closed
+    const query = body.dataset.query;
+    try {
+        const res = await fetch(`/api/recordings?${query}`, { credentials: 'same-origin' });
+        if (!res.ok) return;
+        const recordings = await res.json();
+        // Not a list the user switched away from (Mine / All) meanwhile.
+        if (body.dataset.query === query) renderRecordingsList(body, recordings);
+    } catch (_) {}
+}
+
+// My recordings: the ones the user took part in, in any channel, also
+// after a group call's channel is gone.
+function openMyRecordings() {
+    openRecordings(null);
+}
+
+// openRecordings shows a channel's recordings, or with a null channel the
+// user's own.
 async function openRecordings(channelID) {
+    const mine = channelID === null;
     const existing = document.getElementById('recordings-modal');
     if (existing) existing.remove();
 
@@ -155,7 +182,11 @@ async function openRecordings(channelID) {
     modal.innerHTML = `
         <div class="bg-vc-sidebar border border-vc-border rounded-xl shadow-xl w-full max-w-2xl max-h-[85vh] flex flex-col">
             <div class="px-5 py-3 border-b border-vc-border flex items-center">
-                <h3 class="font-semibold text-vc-text">Recordings</h3>
+                <h3 class="font-semibold text-vc-text">${mine ? 'My recordings' : 'Recordings'}</h3>
+                ${mine && window.VOCALA_IS_ADMIN ? `<div class="ml-3 flex text-xs rounded-lg border border-vc-border overflow-hidden">
+                    <button data-scope="mine=1" class="px-2 py-1 bg-vc-hover text-vc-text">Mine</button>
+                    <button data-scope="all=1" class="px-2 py-1 text-vc-muted hover:text-vc-text" title="Every recording on the server (admin)">All</button>
+                </div>` : ''}
                 <button data-act="close" class="ml-auto text-vc-muted hover:text-vc-text transition" title="Close">
                     <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"/></svg>
                 </button>
@@ -174,28 +205,67 @@ async function openRecordings(channelID) {
     document.body.appendChild(modal);
 
     const body = modal.querySelector('#recordings-body');
+    body.dataset.query = mine ? 'mine=1' : `channel_id=${encodeURIComponent(channelID)}`;
+    body.dataset.mine = mine ? '1' : '';
+    // Admins switch My recordings to every recording on the server.
+    modal.querySelectorAll('[data-scope]').forEach(btn => btn.addEventListener('click', () => {
+        modal.querySelectorAll('[data-scope]').forEach(b => {
+            const on = b === btn;
+            b.classList.toggle('bg-vc-hover', on);
+            b.classList.toggle('text-vc-text', on);
+            b.classList.toggle('text-vc-muted', !on);
+        });
+        modal.querySelector('h3').textContent = btn.dataset.scope === 'all=1' ? 'All recordings' : 'My recordings';
+        body.dataset.query = btn.dataset.scope;
+        body.textContent = 'Loading…';
+        refreshRecordings(body);
+    }));
+    const query = body.dataset.query;
     try {
-        const res = await fetch(`/api/recordings?channel_id=${encodeURIComponent(channelID)}`, { credentials: 'same-origin' });
+        const res = await fetch(`/api/recordings?${query}`, { credentials: 'same-origin' });
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        renderRecordingsList(body, await res.json());
+        const recordings = await res.json();
+        if (body.dataset.query === query) renderRecordingsList(body, recordings);
     } catch (err) {
         console.error('Failed to load recordings:', err);
-        body.textContent = 'Failed to load recordings.';
+        if (body.dataset.query === query) body.textContent = 'Failed to load recordings.';
     }
 }
 
+// While a transcript is being made, the open list refreshes itself.
+let recordingsPoll = null;
+
 function renderRecordingsList(body, recordings) {
+    clearTimeout(recordingsPoll);
+    if (recordings.some(r => r.transcript_status === 'pending' || r.transcript_status === 'running')) {
+        recordingsPoll = setTimeout(() => refreshRecordings(body), 10000);
+    }
+    const mine = !!body.dataset.mine;
     if (!recordings.length) {
-        body.textContent = 'No recordings yet. Start one with the record button in a call.';
+        body.textContent = body.dataset.query === 'all=1'
+            ? 'No recordings on this server.'
+            : mine
+            ? 'No recordings with you yet. Recordings you started or spoke in appear here.'
+            : 'No recordings yet. Start one with the record button in a call.';
         return;
     }
     body.innerHTML = '';
     for (const rec of recordings) {
-        body.appendChild(renderRecording(rec));
+        body.appendChild(renderRecording(rec, mine));
     }
 }
 
-function renderRecording(rec) {
+// recordingChannelLabel names where a recording was made, for My recordings.
+function recordingChannelLabel(rec) {
+    switch (rec.channel_kind) {
+        case 'channel': return `#${rec.channel_name}`;
+        case 'dm': return 'Direct call';
+        case 'group': return 'Group call';
+        default: return 'Deleted channel';
+    }
+}
+
+function renderRecording(rec, showChannel) {
     const card = document.createElement('div');
     card.className = 'border border-vc-border rounded-lg p-3 bg-vc-bg/40';
 
@@ -208,7 +278,8 @@ function renderRecording(rec) {
 
     card.innerHTML = `
         <div class="flex flex-wrap items-baseline gap-x-2 gap-y-1">
-            <span class="font-medium text-vc-text">${escapeHTML(started.toLocaleString())}</span>
+            ${showChannel ? `<span class="font-medium text-vc-text">${escapeHTML(recordingChannelLabel(rec))}</span>` : ''}
+            <span class="${showChannel ? '' : 'font-medium text-vc-text'}">${escapeHTML(started.toLocaleString())}</span>
             ${duration ? `<span class="text-xs">${duration}</span>` : ''}
             ${statusBadge}
             <span class="text-xs ml-auto">started by ${escapeHTML(rec.started_by)}</span>
@@ -225,8 +296,76 @@ function renderRecording(rec) {
         for (const seg of rec.segments) {
             list.appendChild(renderSegment(rec, seg));
         }
+        // A partly saved recording is transcribed once the rest is stored.
+        if (window.VOCALA_TRANSCRIPTION && rec.segments.length && rec.status === 'ready') {
+            card.appendChild(renderTranscriptBlock(rec));
+        }
     }
     return card;
+}
+
+// --- Transcript ---
+
+function renderTranscriptBlock(rec) {
+    const block = document.createElement('div');
+    block.className = 'mt-3 pt-2 border-t border-vc-border text-xs flex flex-wrap items-center gap-2';
+    const status = rec.transcript_status;
+    const button = (label, act) =>
+        `<button data-act="${act}" class="px-2 py-1 rounded border border-vc-border hover:bg-vc-hover text-vc-text transition">${label}</button>`;
+    if (status === 'pending' || status === 'running') {
+        block.innerHTML = `<span class="flex items-center gap-1.5"><span class="w-2 h-2 rounded-full bg-vc-yellow animate-pulse"></span>Transcribing…</span>`;
+    } else if (status === 'ready') {
+        block.innerHTML = `<span>Transcript</span>${button('Show', 'show')}
+            <a href="/api/recordings/transcript?recording_id=${rec.id}&download=1" class="text-vc-accent hover:underline">Download .md</a>
+            <pre data-text class="hidden w-full mt-2 p-2 rounded bg-vc-bg border border-vc-border whitespace-pre-wrap font-sans text-sm text-vc-text max-h-80 overflow-y-auto"></pre>`;
+    } else {
+        const failed = status === 'failed';
+        block.innerHTML = `${failed ? '<span class="text-vc-yellow">Transcription failed.</span>' : '<span>No transcript.</span>'}
+            ${button(failed ? 'Try again' : 'Transcribe', 'transcribe')}`;
+    }
+    block.querySelector('[data-act="show"]')?.addEventListener('click', (e) => toggleTranscript(rec, block, e.target));
+    block.querySelector('[data-act="transcribe"]')?.addEventListener('click', () => queueTranscript(rec, block));
+    return block;
+}
+
+async function toggleTranscript(rec, block, btn) {
+    const pre = block.querySelector('[data-text]');
+    if (!pre.classList.contains('hidden')) {
+        pre.classList.add('hidden');
+        btn.textContent = 'Show';
+        return;
+    }
+    if (!pre.dataset.loaded) {
+        pre.textContent = 'Loading…';
+        pre.classList.remove('hidden');
+        try {
+            const res = await fetch(`/api/recordings/transcript?recording_id=${rec.id}`, { credentials: 'same-origin' });
+            if (!res.ok) throw new Error(`HTTP ${res.status}`);
+            pre.textContent = await res.text();
+            pre.dataset.loaded = '1';
+        } catch (err) {
+            console.error('Failed to load transcript:', err);
+            pre.textContent = 'Failed to load the transcript.';
+            return;
+        }
+    }
+    pre.classList.remove('hidden');
+    btn.textContent = 'Hide';
+}
+
+async function queueTranscript(rec, block) {
+    const form = new FormData();
+    form.append('recording_id', rec.id);
+    form.append('csrf_token', getCSRFToken());
+    try {
+        const res = await fetch('/api/recordings/transcribe', { method: 'POST', body: form, credentials: 'same-origin' });
+        if (!res.ok && res.status !== 409) throw new Error(`HTTP ${res.status}`);
+        const body = document.getElementById('recordings-body');
+        if (body) refreshRecordings(body);
+    } catch (err) {
+        console.error('Failed to queue transcription:', err);
+        block.querySelector('button').textContent = 'Failed, try again';
+    }
 }
 
 function renderSegment(rec, seg) {

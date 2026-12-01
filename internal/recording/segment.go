@@ -1,6 +1,8 @@
 package recording
 
 import (
+	"os"
+	"strings"
 	"time"
 
 	"github.com/pion/rtp"
@@ -15,13 +17,41 @@ const (
 	maxGap = opusClockRate // one second of RTP time
 	// silenceFrameSamples is the length of opusSilence.
 	silenceFrameSamples = opusClockRate / 50 // 20 ms
+	// maxOpusPacketSamples is the longest Opus packet, 120 ms.
+	maxOpusPacketSamples = opusClockRate * 120 / 1000
 )
 
 // opusSilence is a 20 ms CELT frame of silence, the one browsers send.
 var opusSilence = []byte{0xF8, 0xFF, 0xFE}
 
-// segment is one participant's continuous audio, written as Ogg/Opus to a
-// temporary file until it is finished and moved to storage.
+// Segment file formats. WebRTC audio is written as Ogg; audio that mobile
+// clients send over WebSocket arrives already packed by MediaRecorder and
+// is stored in its own container.
+const (
+	formatOgg  = "ogg"
+	formatWebM = "webm"
+	formatMP4  = "mp4"
+)
+
+// mediaRecorderTimeslice is how much audio one WebSocket chunk carries
+// (MediaRecorder.start(60) in app.js); it closes the last chunk's duration.
+const mediaRecorderTimeslice = 60 * time.Millisecond
+
+// FormatForMIME maps a MediaRecorder MIME type to a segment format, or ""
+// for a container the recorder does not store.
+func FormatForMIME(mime string) string {
+	switch {
+	case strings.HasPrefix(mime, "audio/webm"):
+		return formatWebM
+	case strings.HasPrefix(mime, "audio/mp4"):
+		return formatMP4
+	}
+	return ""
+}
+
+// segment is one participant's continuous audio, written to a temporary
+// file until it is finished and moved to storage: Ogg/Opus built from RTP
+// packets, or MediaRecorder chunks appended as they come.
 //
 // The Ogg writer advances time by the samples it is given, not by RTP
 // timestamps, so lost packets would make the file shorter than the call and
@@ -34,7 +64,12 @@ type segment struct {
 	key       string
 	tmpPath   string
 	startedAt time.Time
-	w         *oggwriter.OggWriter
+	format    string
+
+	ogg *oggwriter.OggWriter // formatOgg
+
+	file   *os.File  // MediaRecorder formats
+	lastAt time.Time // arrival of the last chunk
 
 	hasTS       bool
 	firstTS     uint32
@@ -43,12 +78,34 @@ type segment struct {
 	filled      int    // silence frames inserted for lost packets
 }
 
-func openSegment(id, userID int64, name, key, tmpPath string, startedAt time.Time) (*segment, error) {
-	w, err := oggwriter.New(tmpPath, opusClockRate, 2)
+func openSegment(id, userID int64, name, key, tmpPath, format string, startedAt time.Time) (*segment, error) {
+	s := &segment{id: id, userID: userID, name: name, key: key, tmpPath: tmpPath, startedAt: startedAt, format: format}
+	var err error
+	if format == formatOgg {
+		s.ogg, err = oggwriter.New(tmpPath, opusClockRate, 2)
+	} else {
+		s.file, err = os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o640)
+	}
 	if err != nil {
 		return nil, err
 	}
-	return &segment{id: id, userID: userID, name: name, key: key, tmpPath: tmpPath, startedAt: startedAt, w: w}, nil
+	return s, nil
+}
+
+// appendChunk adds a MediaRecorder chunk that arrived at time at.
+func (s *segment) appendChunk(chunk []byte, at time.Time) error {
+	if _, err := s.file.Write(chunk); err != nil {
+		return err
+	}
+	s.lastAt = at
+	return nil
+}
+
+func (s *segment) close() error {
+	if s.ogg != nil {
+		return s.ogg.Close()
+	}
+	return s.file.Close()
 }
 
 // breaksAt reports whether pkt cannot continue this file: after a long
@@ -73,7 +130,7 @@ func (s *segment) write(pkt *rtp.Packet) error {
 			return err
 		}
 	}
-	if err := s.w.WriteRTP(pkt); err != nil {
+	if err := s.ogg.WriteRTP(pkt); err != nil {
 		return err
 	}
 	if !s.hasTS {
@@ -81,7 +138,7 @@ func (s *segment) write(pkt *rtp.Packet) error {
 		s.hasTS = true
 	}
 	s.lastTS = pkt.Timestamp
-	s.lastSamples = opusSamples(pkt.Payload)
+	s.lastSamples, _ = opusSamples(pkt.Payload) // checked by the caller
 	return nil
 }
 
@@ -96,7 +153,7 @@ func (s *segment) fillGap(delta uint32) error {
 			Header:  rtp.Header{Version: 2, Timestamp: s.lastTS + s.lastSamples},
 			Payload: opusSilence,
 		}
-		if err := s.w.WriteRTP(silence); err != nil {
+		if err := s.ogg.WriteRTP(silence); err != nil {
 			return err
 		}
 		s.lastTS += s.lastSamples
@@ -107,6 +164,13 @@ func (s *segment) fillGap(delta uint32) error {
 }
 
 func (s *segment) duration() time.Duration {
+	if s.format != formatOgg {
+		if s.lastAt.IsZero() {
+			return 0
+		}
+		// startedAt is when the first chunk's audio began (see writeChunk).
+		return s.lastAt.Sub(s.startedAt)
+	}
 	if !s.hasTS {
 		return 0
 	}
@@ -115,11 +179,11 @@ func (s *segment) duration() time.Duration {
 }
 
 // opusSamples returns the number of 48 kHz samples in an Opus packet, from
-// its TOC byte (RFC 6716, section 3.1). It returns 20 ms for a malformed
-// packet, the browsers' default frame.
-func opusSamples(payload []byte) uint32 {
+// its TOC byte (RFC 6716, section 3.1), and false for a packet the Ogg
+// writer would reject: no frame count, zero frames, more than 120 ms.
+func opusSamples(payload []byte) (uint32, bool) {
 	if len(payload) == 0 {
-		return silenceFrameSamples
+		return 0, false
 	}
 	toc := payload[0]
 	config := toc >> 3
@@ -138,9 +202,13 @@ func opusSamples(payload []byte) uint32 {
 		frames = 2
 	case 3:
 		if len(payload) < 2 {
-			return silenceFrameSamples
+			return 0, false
 		}
 		frames = uint32(payload[1] & 0x3F)
 	}
-	return frame * frames
+	samples := frame * frames
+	if samples == 0 || samples > maxOpusPacketSamples {
+		return 0, false
+	}
+	return samples, true
 }

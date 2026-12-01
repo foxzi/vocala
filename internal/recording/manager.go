@@ -40,6 +40,7 @@ var (
 	ErrNotRecording     = errors.New("recording: channel is not being recorded")
 	ErrTooSoon          = errors.New("recording: started too recently")
 	ErrNotFound         = errors.New("recording: not found")
+	ErrClosing          = errors.New("recording: server is shutting down")
 )
 
 // Config tunes the Manager.
@@ -48,7 +49,17 @@ type Config struct {
 	TmpDir string
 	// MaxDuration stops a forgotten recording; 0 means no limit.
 	MaxDuration time.Duration
+	// UploadAttempts and UploadBackoff (doubled after each failure) ride
+	// out a short storage outage when a segment is moved to storage.
+	// Zero values mean 5 attempts starting at 10 s (about 2.5 minutes).
+	UploadAttempts int
+	UploadBackoff  time.Duration
 }
+
+// storageTimeout bounds one storage call (upload of one segment, a delete,
+// a lookup), so a storage that accepts connections but never answers
+// cannot hold a recording or the shutdown forever.
+const storageTimeout = 5 * time.Minute
 
 // State is what clients see about a channel's recording. A stopped
 // recording keeps its RecordingID so clients can tell a late "stopped"
@@ -70,16 +81,34 @@ type Manager struct {
 	blobs  storage.Blobs
 	cfg    Config
 	notify func(channelID int64, st State)
+	// onRecorded is told about every recording whose audio is in storage.
+	onRecorded func(channelID, recordingID int64)
+	// onStreamBroken is told, diskRetry after a disk error, that a
+	// WebSocket audio stream needs a new stream (with a header) to be
+	// recorded again.
+	onStreamBroken func(channelID, userID int64)
 
 	mu        sync.RWMutex
 	active    map[int64]*session
 	lastStart map[int64]time.Time
+	closing   bool // StopAll ran: no new recordings
+
+	// maintenance serializes retention cleanup with the background upload
+	// retry, so a recording deleted by retention cannot get its file back
+	// from an upload that was still running.
+	maintenance sync.Mutex
 
 	// writers counts recordings whose files are still being finished.
 	writers sync.WaitGroup
 }
 
 func NewManager(db *sql.DB, blobs storage.Blobs, cfg Config) (*Manager, error) {
+	if cfg.UploadAttempts <= 0 {
+		cfg.UploadAttempts = 5
+	}
+	if cfg.UploadBackoff <= 0 {
+		cfg.UploadBackoff = 10 * time.Second
+	}
 	if err := os.MkdirAll(cfg.TmpDir, 0o750); err != nil {
 		return nil, fmt.Errorf("recording: create %s: %w", cfg.TmpDir, err)
 	}
@@ -96,12 +125,42 @@ func (m *Manager) OnStateChange(fn func(channelID int64, st State)) {
 	m.notify = fn
 }
 
-// event is one packet, or the end of a track, on its way to the writer.
+// OnStreamBroken registers who restarts a WebSocket client's MediaRecorder
+// after a disk error broke its stream. Set it before recording starts.
+func (m *Manager) OnStreamBroken(fn func(channelID, userID int64)) {
+	m.onStreamBroken = fn
+}
+
+// restartStreamLater asks, after delay, for a new stream of the user's
+// WebSocket audio: raw WebM cannot resume mid-stream, neither after a disk
+// error nor after a lost chunk.
+func (m *Manager) restartStreamLater(s *session, userID int64, delay time.Duration) {
+	if m.onStreamBroken == nil {
+		return
+	}
+	time.AfterFunc(delay, func() {
+		m.mu.RLock()
+		live := m.active[s.channelID] == s
+		m.mu.RUnlock()
+		if live { // not after the recording ended
+			m.onStreamBroken(s.channelID, userID)
+		}
+	})
+}
+
+// event is an RTP packet, a MediaRecorder chunk or the end of a track, on
+// its way to the writer.
 type event struct {
 	trackKey string
 	userID   int64
 	name     string
-	packet   []byte // nil for the end of the track
+	packet   []byte    // RTP packet from the SFU
+	chunk    []byte    // MediaRecorder chunk from a WebSocket client
+	at       time.Time // arrival of packet or chunk
+	format   string    // set on the start of a MediaRecorder stream
+	// gap is set on a chunk when something of its stream (a chunk, or the
+	// announcement of the stream) was lost right before it.
+	gap bool
 }
 
 // session is one active recording.
@@ -115,9 +174,21 @@ type session struct {
 	dropped   atomic.Int64
 
 	// Owned by the writer goroutine.
-	segments map[string]*segment // by SFU track key
-	broken   map[string]bool     // tracks whose file could not be opened
-	opened   int                 // segments created
+	segments map[string]*segment  // by SFU track key
+	broken   map[string]time.Time // tracks whose file failed: not retried before this time (zero: until the next WebSocket stream)
+	diskErrs int                  // failed file opens and writes, retries included
+	badOpus  int                  // malformed Opus packets skipped
+	opened   int                  // segments created
+	streams  map[string]string    // WebSocket streams announced, waiting for their first chunk: key -> format
+	headless int                  // chunks of streams that started before the recording
+
+	// gaps marks WebSocket streams that lost a chunk or an announcement on
+	// the way (full queue, rate limit) since their last queued event; the
+	// next queued chunk carries the mark. Raw WebM cannot skip bytes, so the
+	// writer closes the file there and asks the client for a new stream.
+	// Kept by producers, hence the mutex.
+	gapsMu sync.Mutex
+	gaps   map[string]bool
 
 	pending sync.WaitGroup // segments being moved to storage
 	failed  atomic.Bool
@@ -130,8 +201,11 @@ func (s *session) state() State {
 // Start begins recording channelID on behalf of the named participant.
 func (m *Manager) Start(channelID, userID int64, username string) (State, error) {
 	m.mu.RLock()
-	current, last := m.active[channelID], m.lastStart[channelID]
+	current, last, closing := m.active[channelID], m.lastStart[channelID], m.closing
 	m.mu.RUnlock()
+	if closing {
+		return State{}, ErrClosing
+	}
 	if current != nil {
 		return current.state(), ErrAlreadyRecording
 	}
@@ -154,7 +228,9 @@ func (m *Manager) Start(channelID, userID int64, username string) (State, error)
 	s := &session{
 		id: id, channelID: channelID, startedBy: username, startedAt: now,
 		queue:    make(chan event, queueSize),
-		segments: make(map[string]*segment), broken: make(map[string]bool),
+		segments: make(map[string]*segment), broken: make(map[string]time.Time),
+		streams: make(map[string]string),
+		gaps:    make(map[string]bool),
 	}
 	if m.cfg.MaxDuration > 0 {
 		// Set before s is published: end reads s.limit from another goroutine.
@@ -164,14 +240,23 @@ func (m *Manager) Start(channelID, userID int64, username string) (State, error)
 		})
 	}
 	m.mu.Lock()
-	if current := m.active[channelID]; current != nil {
-		// Another participant started one at the same moment.
+	if current := m.active[channelID]; current != nil || m.closing {
+		// Another participant started one at the same moment, or the
+		// server began to shut down during the insert.
 		m.mu.Unlock()
 		if s.limit != nil {
 			s.limit.Stop()
 		}
 		m.db.Exec(`DELETE FROM recordings WHERE id = ?`, id)
+		if current == nil {
+			return State{}, ErrClosing
+		}
 		return current.state(), ErrAlreadyRecording
+	}
+	for ch, t := range m.lastStart {
+		if now.Sub(t) >= startCooldown {
+			delete(m.lastStart, ch) // temporary group channels come and go
+		}
 	}
 	m.active[channelID] = s
 	m.lastStart[channelID] = now
@@ -203,6 +288,7 @@ func (m *Manager) Stop(channelID int64) error {
 // shutdown.
 func (m *Manager) StopAll() {
 	m.mu.Lock()
+	m.closing = true
 	all := make([]*session, 0, len(m.active))
 	for ch, s := range m.active {
 		all = append(all, s)
@@ -270,12 +356,77 @@ func (m *Manager) AudioPacket(channelID, userID int64, username, trackKey string
 	if s == nil {
 		return
 	}
-	ev := event{trackKey: trackKey, userID: userID, name: username, packet: append([]byte(nil), raw...)}
+	// The arrival time, not the writer's: the queue may lag behind, and a
+	// new segment starts at its first packet.
+	ev := event{trackKey: trackKey, userID: userID, name: username, packet: append([]byte(nil), raw...), at: time.Now()}
 	select {
 	case s.queue <- ev:
 	default:
 		s.dropped.Add(1)
 	}
+}
+
+// MediaStreamStarted announces that the client behind streamKey started a
+// new MediaRecorder stream of the given format: the next chunk is its
+// first, with the container header. Only such a stream can be stored —
+// chunks without the header cannot be decoded — so when recording starts,
+// signaling asks the clients to restart their recorder.
+func (m *Manager) MediaStreamStarted(channelID int64, streamKey, format string) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if s := m.active[channelID]; s != nil {
+		s.gapsMu.Lock()
+		defer s.gapsMu.Unlock()
+		select {
+		case s.queue <- event{trackKey: streamKey, format: format}:
+			// A loss before it belonged to the previous stream, which ends here.
+			delete(s.gaps, streamKey)
+		default:
+			s.dropped.Add(1)
+			// Its chunks must not continue the previous stream's file.
+			s.gaps[streamKey] = true
+		}
+	}
+}
+
+// MediaChunkLost reports a chunk of streamKey that was dropped before it
+// reached the recorder.
+func (m *Manager) MediaChunkLost(channelID int64, streamKey string) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if s := m.active[channelID]; s != nil {
+		s.gapsMu.Lock()
+		s.gaps[streamKey] = true
+		s.gapsMu.Unlock()
+	}
+}
+
+// MediaChunk receives one chunk of a MediaRecorder stream that a mobile
+// client sends over WebSocket instead of WebRTC. streamKey identifies the
+// client connection. Like AudioPacket it never blocks.
+func (m *Manager) MediaChunk(channelID, userID int64, username, streamKey string, chunk []byte) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	s := m.active[channelID]
+	if s == nil {
+		return
+	}
+	ev := event{trackKey: streamKey, userID: userID, name: username, chunk: append([]byte(nil), chunk...), at: time.Now()}
+	s.gapsMu.Lock()
+	defer s.gapsMu.Unlock()
+	ev.gap = s.gaps[streamKey]
+	select {
+	case s.queue <- ev:
+		delete(s.gaps, streamKey)
+	default:
+		s.dropped.Add(1)
+		s.gaps[streamKey] = true
+	}
+}
+
+// MediaStreamEnded closes the file of a WebSocket media stream.
+func (m *Manager) MediaStreamEnded(channelID int64, streamKey string) {
+	m.AudioTrackEnded(channelID, streamKey)
 }
 
 // AudioTrackEnded closes the file of a track that stopped (peer left,
@@ -296,12 +447,21 @@ func (m *Manager) AudioTrackEnded(channelID int64, trackKey string) {
 func (m *Manager) run(s *session) {
 	defer m.writers.Done()
 	for ev := range s.queue {
+		if ev.format != "" {
+			m.startStream(s, ev)
+			continue
+		}
+		if ev.chunk != nil {
+			m.writeChunk(s, ev)
+			continue
+		}
 		if ev.packet == nil {
 			if seg, ok := s.segments[ev.trackKey]; ok {
 				delete(s.segments, ev.trackKey)
 				m.finish(s, seg)
 			}
 			delete(s.broken, ev.trackKey)
+			delete(s.streams, ev.trackKey)
 			continue
 		}
 		m.write(s, ev)
@@ -314,12 +474,48 @@ func (m *Manager) run(s *session) {
 	m.complete(s)
 }
 
+// diskRetry is how long a track waits after a disk error before the
+// writer tries a new file: a full disk usually frees up as finished
+// segments move to storage. The audio in between is lost.
+var diskRetry = 10 * time.Second
+
+// gapRestart is how long a WebSocket client that lost a chunk waits before
+// it is asked for a new stream: not the disk's diskRetry, only a moment
+// for the rate limit that usually dropped it to refill.
+var gapRestart = time.Second
+
+// brokenNow reports whether the track is still waiting after a disk error.
+func (s *session) brokenNow(key string) bool {
+	until, ok := s.broken[key]
+	if !ok {
+		return false
+	}
+	if until.IsZero() || time.Now().Before(until) {
+		return true
+	}
+	delete(s.broken, key)
+	return false
+}
+
+// markBroken stops writing the track for a while; until is zero for a
+// WebSocket stream, which can only resume with a new stream (header).
+func (s *session) markBroken(key string, until time.Time) {
+	s.broken[key] = until
+	s.diskErrs++
+}
+
 func (m *Manager) write(s *session, ev event) {
-	if s.broken[ev.trackKey] {
+	if s.brokenNow(ev.trackKey) {
 		return
 	}
 	var pkt rtp.Packet
 	if err := pkt.Unmarshal(ev.packet); err != nil || len(pkt.Payload) == 0 {
+		return
+	}
+	if _, ok := opusSamples(pkt.Payload); !ok {
+		// The Ogg writer rejects it; that is the sender's packet, not a
+		// disk error, and must not cost the track diskRetry of audio.
+		s.badOpus++
 		return
 	}
 	seg := s.segments[ev.trackKey]
@@ -330,20 +526,82 @@ func (m *Manager) write(s *session, ev event) {
 	}
 	if seg == nil {
 		var err error
-		if seg, err = m.openSegment(s, ev.userID, ev.name); err != nil {
-			logger.Error("recording: %d: open segment for user %d: %v", s.id, ev.userID, err)
-			s.broken[ev.trackKey] = true
-			s.failed.Store(true)
+		if seg, err = m.openSegment(s, ev.userID, ev.name, formatOgg, ev.at); err != nil {
+			logger.Error("recording: %d: open segment for user %d, retrying in %s: %v", s.id, ev.userID, diskRetry, err)
+			s.markBroken(ev.trackKey, time.Now().Add(diskRetry))
 			return
 		}
 		s.opened++
 		s.segments[ev.trackKey] = seg
 	}
 	if err := seg.write(&pkt); err != nil {
-		logger.Error("recording: %d: write segment %d: %v", s.id, seg.id, err)
+		logger.Error("recording: %d: write segment %d, new file in %s: %v", s.id, seg.id, diskRetry, err)
 		delete(s.segments, ev.trackKey)
-		s.broken[ev.trackKey] = true
-		s.failed.Store(true)
+		s.markBroken(ev.trackKey, time.Now().Add(diskRetry))
+		m.finish(s, seg)
+	}
+}
+
+// startStream closes the file of the stream's previous MediaRecorder; the
+// next chunk opens a new one.
+func (m *Manager) startStream(s *session, ev event) {
+	if seg, ok := s.segments[ev.trackKey]; ok {
+		delete(s.segments, ev.trackKey)
+		m.finish(s, seg)
+	}
+	delete(s.broken, ev.trackKey)
+	s.streams[ev.trackKey] = ev.format
+}
+
+// writeChunk appends a MediaRecorder chunk. Chunks of a stream that began
+// before the recording are dropped: they lack the container header.
+func (m *Manager) writeChunk(s *session, ev event) {
+	if ev.gap {
+		// Something right before this chunk never arrived — a chunk, or the
+		// announcement of a stream, including one asked for after an
+		// earlier loss or at the start of the recording. Keep the file
+		// valid up to the gap, drop the rest of this stream and ask the
+		// client for a new one.
+		if seg, ok := s.segments[ev.trackKey]; ok {
+			delete(s.segments, ev.trackKey)
+			m.finish(s, seg)
+		}
+		delete(s.streams, ev.trackKey)
+		s.headless++
+		logger.Warn("recording: %d: WebSocket audio of user %d lost a chunk, asking for a new stream", s.id, ev.userID)
+		s.broken[ev.trackKey] = time.Time{} // until the new stream
+		m.restartStreamLater(s, ev.userID, gapRestart)
+		return
+	}
+	if s.brokenNow(ev.trackKey) {
+		return // the chunk belongs to the dead stream
+	}
+	seg := s.segments[ev.trackKey]
+	if seg == nil {
+		format, announced := s.streams[ev.trackKey]
+		if !announced {
+			s.headless++
+			return
+		}
+		delete(s.streams, ev.trackKey)
+		// The first chunk carries one timeslice of audio recorded before it
+		// was sent.
+		start := ev.at.Add(-mediaRecorderTimeslice)
+		var err error
+		if seg, err = m.openSegment(s, ev.userID, ev.name, format, start); err != nil {
+			logger.Error("recording: %d: open %s segment for user %d, asking for a new stream in %s: %v", s.id, format, ev.userID, diskRetry, err)
+			s.markBroken(ev.trackKey, time.Time{})
+			m.restartStreamLater(s, ev.userID, diskRetry)
+			return
+		}
+		s.opened++
+		s.segments[ev.trackKey] = seg
+	}
+	if err := seg.appendChunk(ev.chunk, ev.at); err != nil {
+		logger.Error("recording: %d: write segment %d, asking for a new stream in %s: %v", s.id, seg.id, diskRetry, err)
+		delete(s.segments, ev.trackKey)
+		s.markBroken(ev.trackKey, time.Time{})
+		m.restartStreamLater(s, ev.userID, diskRetry)
 		m.finish(s, seg)
 	}
 }
@@ -354,7 +612,23 @@ func (m *Manager) complete(s *session) {
 	if n := s.dropped.Load(); n > 0 {
 		logger.Warn("recording: %d: dropped %d packets, the writer fell behind", s.id, n)
 	}
+	if s.headless > 0 {
+		// A few are normal: chunks of the old recorder that arrive between
+		// the start and the client's restart. Many mean a client that does
+		// not restart (old page) or a stream that lost a chunk.
+		logger.Info("recording: %d: skipped %d WebSocket chunks of streams that began before the recording", s.id, s.headless)
+	}
 	defer os.Remove(m.sessionTmpDir(s.id))
+	if s.diskErrs > 0 {
+		logger.Warn("recording: %d: %d failed disk writes (retries included), some audio was lost", s.id, s.diskErrs)
+	}
+	if s.badOpus > 0 {
+		logger.Warn("recording: %d: skipped %d malformed Opus packets", s.id, s.badOpus)
+	}
+	if s.opened == 0 && s.diskErrs > 0 {
+		// Nothing could be written at all: keep it visible as failed.
+		s.failed.Store(true)
+	}
 	if s.opened == 0 && !s.failed.Load() {
 		if _, err := m.db.Exec(`DELETE FROM recordings WHERE id = ?`, s.id); err != nil {
 			logger.Error("recording: delete empty %d: %v", s.id, err)
@@ -371,54 +645,76 @@ func (m *Manager) complete(s *session) {
 		logger.Error("recording: finish %d: %v", s.id, err)
 	}
 	logger.Info("recording: %d stopped (%s)", s.id, status)
+	if status == StatusReady {
+		// A failed one is transcribed once RetryFailedUploads has stored
+		// the rest: a transcript of part of the audio would never be redone.
+		m.recorded(s.channelID, s.id)
+	}
 }
 
 func (m *Manager) sessionTmpDir(recordingID int64) string {
 	return filepath.Join(m.cfg.TmpDir, fmt.Sprint(recordingID))
 }
 
-func (m *Manager) tmpPath(recordingID, segmentID int64) string {
-	return filepath.Join(m.sessionTmpDir(recordingID), fmt.Sprintf("%d.ogg", segmentID))
+func (m *Manager) tmpPath(recordingID, segmentID int64, format string) string {
+	return filepath.Join(m.sessionTmpDir(recordingID), fmt.Sprintf("%d.%s", segmentID, format))
 }
 
-func segmentKey(recordingID, segmentID int64) string {
-	return fmt.Sprintf("recordings/%d/%d.ogg", recordingID, segmentID)
+func segmentKey(recordingID, segmentID int64, format string) string {
+	return fmt.Sprintf("recordings/%d/%d.%s", recordingID, segmentID, format)
 }
 
 // openSegment registers the segment in the database first, so a crash
 // mid-call leaves a row that RecoverInterrupted can match to its file.
-func (m *Manager) openSegment(s *session, userID int64, name string) (*segment, error) {
-	now := time.Now()
+func (m *Manager) openSegment(s *session, userID int64, name, format string, startedAt time.Time) (*segment, error) {
 	tx, err := m.db.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
 	res, err := tx.Exec(
-		`INSERT INTO recording_segments (recording_id, user_id, display_name, started_at_ms, storage_key, format) VALUES (?, ?, ?, ?, '', 'ogg')`,
-		s.id, userID, name, now.UnixMilli(),
+		`INSERT INTO recording_segments (recording_id, user_id, display_name, started_at_ms, storage_key, format) VALUES (?, ?, ?, ?, '', ?)`,
+		s.id, userID, name, startedAt.UnixMilli(), format,
 	)
 	if err != nil {
 		return nil, err
 	}
 	id, _ := res.LastInsertId()
-	key := segmentKey(s.id, id)
+	key := segmentKey(s.id, id, format)
 	if _, err := tx.Exec(`UPDATE recording_segments SET storage_key = ? WHERE id = ?`, key, id); err != nil {
 		return nil, err
 	}
 	if err := os.MkdirAll(m.sessionTmpDir(s.id), 0o750); err != nil {
 		return nil, err
 	}
-	seg, err := openSegment(id, userID, name, key, m.tmpPath(s.id, id), now)
+	seg, err := openSegment(id, userID, name, key, m.tmpPath(s.id, id, format), format, startedAt)
 	if err != nil {
 		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
-		seg.w.Close()
+		seg.close()
 		os.Remove(seg.tmpPath)
 		return nil, err
 	}
 	return seg, nil
+}
+
+// upload moves a finished file to storage, retrying with backoff. A file
+// that still fails stays on the local disk for RetryFailedUploads.
+func (m *Manager) upload(key, localPath string) error {
+	backoff := m.cfg.UploadBackoff
+	var err error
+	for attempt := 1; ; attempt++ {
+		ctx, cancel := context.WithTimeout(context.Background(), storageTimeout)
+		err = m.blobs.PutFile(ctx, key, localPath)
+		cancel()
+		if err == nil || attempt >= m.cfg.UploadAttempts {
+			return err
+		}
+		logger.Warn("recording: upload %s, attempt %d: %v", key, attempt, err)
+		time.Sleep(backoff)
+		backoff *= 2
+	}
 }
 
 // finish closes seg and moves it to storage in the background, so a slow
@@ -435,13 +731,18 @@ func (m *Manager) finish(s *session, seg *segment) {
 }
 
 func (m *Manager) store(seg *segment) error {
-	if err := seg.w.Close(); err != nil {
+	if err := seg.close(); err != nil {
 		return err
 	}
-	if err := m.blobs.PutFile(context.Background(), seg.key, seg.tmpPath); err != nil {
+	// The length goes in before the upload: a local upload is a rename,
+	// and after it only storage knows the file, not how long it is.
+	if _, err := m.db.Exec(`UPDATE recording_segments SET duration_ms = ? WHERE id = ?`,
+		seg.duration().Milliseconds(), seg.id); err != nil {
 		return err
 	}
-	_, err := m.db.Exec(`UPDATE recording_segments SET duration_ms = ?, stored = 1 WHERE id = ?`,
-		seg.duration().Milliseconds(), seg.id)
+	if err := m.upload(seg.key, seg.tmpPath); err != nil {
+		return err
+	}
+	_, err := m.db.Exec(`UPDATE recording_segments SET stored = 1 WHERE id = ?`, seg.id)
 	return err
 }
