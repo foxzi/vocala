@@ -131,14 +131,14 @@ func (m *Manager) OnStreamBroken(fn func(channelID, userID int64)) {
 	m.onStreamBroken = fn
 }
 
-// restartStreamLater asks, after diskRetry, for a new stream of the user's
+// restartStreamLater asks, after delay, for a new stream of the user's
 // WebSocket audio: raw WebM cannot resume mid-stream, neither after a disk
 // error nor after a lost chunk.
-func (m *Manager) restartStreamLater(s *session, userID int64) {
+func (m *Manager) restartStreamLater(s *session, userID int64, delay time.Duration) {
 	if m.onStreamBroken == nil {
 		return
 	}
-	time.AfterFunc(diskRetry, func() {
+	time.AfterFunc(delay, func() {
 		m.mu.RLock()
 		live := m.active[s.channelID] == s
 		m.mu.RUnlock()
@@ -479,6 +479,11 @@ func (m *Manager) run(s *session) {
 // segments move to storage. The audio in between is lost.
 var diskRetry = 10 * time.Second
 
+// gapRestart is how long a WebSocket client that lost a chunk waits before
+// it is asked for a new stream: not the disk's diskRetry, only a moment
+// for the rate limit that usually dropped it to refill.
+var gapRestart = time.Second
+
 // brokenNow reports whether the track is still waiting after a disk error.
 func (s *session) brokenNow(key string) bool {
 	until, ok := s.broken[key]
@@ -551,27 +556,25 @@ func (m *Manager) startStream(s *session, ev event) {
 // writeChunk appends a MediaRecorder chunk. Chunks of a stream that began
 // before the recording are dropped: they lack the container header.
 func (m *Manager) writeChunk(s *session, ev event) {
-	if s.brokenNow(ev.trackKey) {
-		return // the chunk belongs to the dead stream
-	}
 	if ev.gap {
-		// Something right before this chunk never arrived: keep the file
+		// Something right before this chunk never arrived — a chunk, or the
+		// announcement of a stream, including one asked for after an
+		// earlier loss or at the start of the recording. Keep the file
 		// valid up to the gap, drop the rest of this stream and ask the
 		// client for a new one.
-		seg, recorded := s.segments[ev.trackKey]
-		if recorded {
+		if seg, ok := s.segments[ev.trackKey]; ok {
 			delete(s.segments, ev.trackKey)
 			m.finish(s, seg)
 		}
-		_, announced := s.streams[ev.trackKey]
 		delete(s.streams, ev.trackKey)
 		s.headless++
-		if recorded || announced {
-			logger.Warn("recording: %d: WebSocket audio of user %d lost a chunk, asking for a new stream in %s", s.id, ev.userID, diskRetry)
-			s.broken[ev.trackKey] = time.Time{} // until the new stream
-			m.restartStreamLater(s, ev.userID)
-		}
+		logger.Warn("recording: %d: WebSocket audio of user %d lost a chunk, asking for a new stream", s.id, ev.userID)
+		s.broken[ev.trackKey] = time.Time{} // until the new stream
+		m.restartStreamLater(s, ev.userID, gapRestart)
 		return
+	}
+	if s.brokenNow(ev.trackKey) {
+		return // the chunk belongs to the dead stream
 	}
 	seg := s.segments[ev.trackKey]
 	if seg == nil {
@@ -588,7 +591,7 @@ func (m *Manager) writeChunk(s *session, ev event) {
 		if seg, err = m.openSegment(s, ev.userID, ev.name, format, start); err != nil {
 			logger.Error("recording: %d: open %s segment for user %d, asking for a new stream in %s: %v", s.id, format, ev.userID, diskRetry, err)
 			s.markBroken(ev.trackKey, time.Time{})
-			m.restartStreamLater(s, ev.userID)
+			m.restartStreamLater(s, ev.userID, diskRetry)
 			return
 		}
 		s.opened++
@@ -598,7 +601,7 @@ func (m *Manager) writeChunk(s *session, ev event) {
 		logger.Error("recording: %d: write segment %d, asking for a new stream in %s: %v", s.id, seg.id, diskRetry, err)
 		delete(s.segments, ev.trackKey)
 		s.markBroken(ev.trackKey, time.Time{})
-		m.restartStreamLater(s, ev.userID)
+		m.restartStreamLater(s, ev.userID, diskRetry)
 		m.finish(s, seg)
 	}
 }

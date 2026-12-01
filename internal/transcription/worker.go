@@ -35,6 +35,11 @@ const (
 	unavailableBackoff = 30 * time.Second
 	// retryBackoff spaces out attempts after the service rejected a file.
 	retryBackoff = time.Minute
+	// storagePostpones: after this many storage errors in a row (about
+	// 5 minutes) one counts as an attempt. An outage passes before that; an
+	// error that stays (no access to one object) ends in failed instead of
+	// holding the head of the queue forever.
+	storagePostpones = 10
 )
 
 // Transcriber recognizes the speech in one audio file. Ready is closed
@@ -57,6 +62,8 @@ type Worker struct {
 	// and segment, so a retry redoes only what failed: each segment takes
 	// the CPU for a fraction of its length. Used by Run only.
 	done map[int64]map[int64][]speech.Phrase
+	// storageErrs counts storage errors in a row per recording. Run only.
+	storageErrs map[int64]int
 }
 
 func NewWorker(rec *recording.Manager, stt Transcriber, tmpDir string) (*Worker, error) {
@@ -64,7 +71,7 @@ func NewWorker(rec *recording.Manager, stt Transcriber, tmpDir string) (*Worker,
 		return nil, fmt.Errorf("transcription: create %s: %w", tmpDir, err)
 	}
 	return &Worker{rec: rec, stt: stt, tmpDir: tmpDir, wake: make(chan struct{}, 1),
-		done: make(map[int64]map[int64][]speech.Phrase)}, nil
+		done: make(map[int64]map[int64][]speech.Phrase), storageErrs: make(map[int64]int)}, nil
 }
 
 // OnReady registers the callback told about every finished transcript.
@@ -119,12 +126,18 @@ func (w *Worker) Run(ctx context.Context) {
 func (w *Worker) attempt(ctx context.Context, id int64, attempts int) time.Duration {
 	start := time.Now()
 	err := w.process(ctx, id)
+	if errors.Is(err, errStorage) {
+		w.storageErrs[id]++
+	} else {
+		delete(w.storageErrs, id)
+	}
 	switch {
 	case err == nil:
 		delete(w.done, id)
 		logger.Info("transcription: recording %d done in %s", id, time.Since(start).Round(time.Second))
 		return 0
-	case ctx.Err() != nil || errors.Is(err, speech.ErrUnavailable) || errors.Is(err, errStorage):
+	case ctx.Err() != nil || errors.Is(err, speech.ErrUnavailable) ||
+		errors.Is(err, errStorage) && w.storageErrs[id]%storagePostpones != 0:
 		// Not the recording's fault: try again later, without counting.
 		logger.Warn("transcription: recording %d postponed: %v", id, err)
 		if err := w.rec.PostponeTranscript(id); err != nil {
@@ -138,6 +151,7 @@ func (w *Worker) attempt(ctx context.Context, id int64, attempts int) time.Durat
 		}
 		if failed {
 			delete(w.done, id)
+			delete(w.storageErrs, id)
 			logger.Error("transcription: recording %d failed after %d attempts: %v", id, maxAttempts, err)
 			return 0
 		}
@@ -191,7 +205,7 @@ func (w *Worker) process(ctx context.Context, id int64) error {
 	}
 	if err := w.rec.StoreTranscript(ctx, id, path); err != nil {
 		os.Remove(path)
-		return err
+		return fmt.Errorf("%w: store transcript: %v", errStorage, err)
 	}
 	if w.onReady != nil {
 		w.onReady(r)

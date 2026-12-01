@@ -338,3 +338,32 @@ func TestRenderKeepsNamesOnOneLine(t *testing.T) {
 		}
 	}
 }
+
+// A storage error that does not pass counts as an attempt now and then,
+// so one unreadable recording cannot hold the head of the queue forever.
+func TestLastingStorageErrorCountsAsAttempt(t *testing.T) {
+	dir := t.TempDir()
+	database.Init(filepath.Join(dir, "test.db"))
+	t.Cleanup(func() { database.DB.Close() })
+	local, err := storage.NewLocal(filepath.Join(dir, "storage"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := recording.NewManager(database.DB, failingOpen{local}, recording.Config{TmpDir: filepath.Join(dir, "storage", "tmp")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, _ := NewWorker(m, &fakeSTT{}, filepath.Join(t.TempDir(), "tr"))
+	id := record(t, m, "Ivan")
+	w.Queue(id)
+	for i := 0; i < storagePostpones; i++ {
+		rid, attempts, ok, _ := m.NextTranscript()
+		if !ok || rid != id {
+			t.Fatalf("NextTranscript = %d, %v", rid, ok)
+		}
+		w.attempt(context.Background(), rid, attempts)
+	}
+	if _, attempts, ok, _ := m.NextTranscript(); !ok || attempts != 1 {
+		t.Fatalf("after %d storage errors: attempts = %d, want 1", storagePostpones, attempts)
+	}
+}

@@ -321,8 +321,12 @@ func scanColumn[T any](db *sql.DB, query string, args ...any) ([]T, error) {
 // files (interrupted = true); a failed one keeps its end time.
 func (m *Manager) settle(id int64, interrupted bool) error {
 	var channelID, startedAt, endedAt int64
-	if err := m.db.QueryRow(`SELECT channel_id, started_at_ms, ended_at_ms FROM recordings WHERE id = ?`, id).
-		Scan(&channelID, &startedAt, &endedAt); err != nil {
+	err := m.db.QueryRow(`SELECT channel_id, started_at_ms, ended_at_ms FROM recordings WHERE id = ?`, id).
+		Scan(&channelID, &startedAt, &endedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil // removed by retention since it was listed
+	}
+	if err != nil {
 		return err
 	}
 	segRows, err := m.db.Query(`SELECT id, started_at_ms, storage_key, format FROM recording_segments WHERE recording_id = ? AND stored = 0`, id)
@@ -426,6 +430,9 @@ func (m *Manager) recoverSegment(recordingID, segmentID, startedAt int64, key, f
 	if err := m.blobs.PutFile(ctx, key, tmp); err != nil {
 		return recovered{}, err
 	}
-	_, err = m.db.Exec(`UPDATE recording_segments SET duration_ms = ?, stored = 1 WHERE id = ?`, max(0, end-startedAt), segmentID)
+	// The file's age only estimates the length; the exact one, saved
+	// before a failed upload, stays.
+	_, err = m.db.Exec(`UPDATE recording_segments SET stored = 1,
+		duration_ms = CASE WHEN duration_ms = 0 THEN ? ELSE duration_ms END WHERE id = ?`, max(0, end-startedAt), segmentID)
 	return recovered{end: end}, err
 }

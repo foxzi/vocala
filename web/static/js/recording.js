@@ -61,13 +61,13 @@ const stoppedRecordings = new Set();
 // to every participant who joins the call.
 function handleRecordingState(msg) {
     if (msg.channel_id !== activeCallChannelID) return;
+    // The "started" of a recording can arrive after its own "stopped".
+    if (msg.active && stoppedRecordings.has(msg.recording_id)) return;
+    if (!msg.active && msg.recording_id) stoppedRecordings.add(msg.recording_id);
     // A "stopped" of an earlier recording can arrive after the next one
     // started; it must not hide the indicator of the running one.
     if (!msg.active && msg.recording_id && recordingState.active &&
         msg.recording_id !== recordingState.recording_id) return;
-    // The "started" of a recording can also arrive after its own "stopped".
-    if (msg.active && stoppedRecordings.has(msg.recording_id)) return;
-    if (!msg.active && msg.recording_id) stoppedRecordings.add(msg.recording_id);
     const wasActive = recordingState.active;
     recordingState = msg;
     renderRecordingState();
@@ -156,8 +156,10 @@ async function refreshRecordings(body) {
     const query = body.dataset.query;
     try {
         const res = await fetch(`/api/recordings?${query}`, { credentials: 'same-origin' });
+        if (!res.ok) return;
+        const recordings = await res.json();
         // Not a list the user switched away from (Mine / All) meanwhile.
-        if (res.ok && body.dataset.query === query) renderRecordingsList(body, await res.json());
+        if (body.dataset.query === query) renderRecordingsList(body, recordings);
     } catch (_) {}
 }
 
@@ -226,7 +228,7 @@ async function openRecordings(channelID) {
         if (body.dataset.query === query) renderRecordingsList(body, recordings);
     } catch (err) {
         console.error('Failed to load recordings:', err);
-        body.textContent = 'Failed to load recordings.';
+        if (body.dataset.query === query) body.textContent = 'Failed to load recordings.';
     }
 }
 

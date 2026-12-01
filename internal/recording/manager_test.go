@@ -801,9 +801,9 @@ func TestDiskErrorAsksWebSocketClientForNewStream(t *testing.T) {
 // A lost announcement of a new stream must not glue its chunks onto the
 // previous stream's file; the client is asked for another stream.
 func TestLostStreamAnnouncementDoesNotJoinStreams(t *testing.T) {
-	old := diskRetry
-	diskRetry = 20 * time.Millisecond
-	t.Cleanup(func() { diskRetry = old })
+	old := gapRestart
+	gapRestart = 20 * time.Millisecond
+	t.Cleanup(func() { gapRestart = old })
 	f := newFixture(t)
 	asked := make(chan struct{}, 4)
 	f.m.OnStreamBroken(func(_, _ int64) { asked <- struct{}{} })
@@ -949,5 +949,63 @@ func TestNoRecordingStartsAfterStopAll(t *testing.T) {
 	f.m.StopAll()
 	if _, err := f.m.Start(1, 1, "alice"); !errors.Is(err, ErrClosing) {
 		t.Fatalf("Start after StopAll = %v, want ErrClosing", err)
+	}
+}
+
+// The announcement of the stream asked for after a loss can be lost too;
+// the client is asked again instead of dropping out of the recording.
+func TestLostRestartAnnouncementAsksAgain(t *testing.T) {
+	old := gapRestart
+	gapRestart = 20 * time.Millisecond
+	t.Cleanup(func() { gapRestart = old })
+	f := newFixture(t)
+	asked := make(chan struct{}, 4)
+	f.m.OnStreamBroken(func(_, _ int64) { asked <- struct{}{} })
+	if _, err := f.m.Start(1, 1, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	wait := func() {
+		t.Helper()
+		select {
+		case <-asked:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the client was never asked for a new stream")
+		}
+	}
+	f.m.MediaStreamStarted(1, "ws-5", "webm")
+	f.m.MediaChunk(1, 5, "phone", "ws-5", []byte("h1"))
+	f.m.MediaChunkLost(1, "ws-5")
+	f.m.MediaChunk(1, 5, "phone", "ws-5", []byte("x"))
+	wait()
+	f.m.MediaChunkLost(1, "ws-5") // the requested stream's announcement
+	f.m.MediaChunk(1, 5, "phone", "ws-5", []byte("h2"))
+	wait()
+	f.m.MediaStreamStarted(1, "ws-5", "webm")
+	f.m.MediaChunk(1, 5, "phone", "ws-5", []byte("h3"))
+
+	if got := segmentContents(t, f.m, stopAndList(t, f.m, 1)[0]); len(got) != 2 || got[0] != "h1" || got[1] != "h3" {
+		t.Fatalf("segments = %q, want [h1 h3]", got)
+	}
+}
+
+// A retried upload keeps the exact length saved before the outage, not
+// the estimate from the file's age.
+func TestRetriedUploadKeepsDuration(t *testing.T) {
+	blobs := &flakyBlobs{down: true}
+	m := flakyFixture(t, blobs)
+	if _, err := m.Start(1, 1, "alice"); err != nil {
+		t.Fatal(err)
+	}
+	talk(t, m, 1, 1, "alice", "a", 0, 100) // 2 s of RTP time, sent at once
+	stopAndList(t, m, 1)
+	blobs.mu.Lock()
+	blobs.down = false
+	blobs.mu.Unlock()
+	if err := m.RetryFailedUploads(); err != nil {
+		t.Fatal(err)
+	}
+	list, _ := m.List(1, 1)
+	if len(list[0].Segments) != 1 || list[0].Segments[0].DurationMs != 2000 {
+		t.Fatalf("segments = %+v, want one of 2000 ms", list[0].Segments)
 	}
 }
