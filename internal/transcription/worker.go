@@ -50,6 +50,11 @@ type Transcriber interface {
 	Ready() <-chan struct{}
 }
 
+// timeouter is a Transcriber that sets its own time limit per segment.
+type timeouter interface {
+	Timeout(segment time.Duration) time.Duration
+}
+
 // Worker transcribes queued recordings one at a time: recognition takes
 // the server's CPU, and one job at a time keeps calls unaffected.
 type Worker struct {
@@ -222,10 +227,14 @@ func (w *Worker) transcribeSegment(ctx context.Context, seg recording.Segment) (
 		return nil, err
 	}
 	defer rc.Close()
+	duration := time.Duration(seg.DurationMs) * time.Millisecond
 	// Generous: medium on four CPU threads runs from 0.4x real time on a
 	// modern CPU to about 1x on an old one, and the service may still be
 	// busy with something else.
-	timeout := 5*time.Minute + 2*time.Duration(seg.DurationMs)*time.Millisecond
+	timeout := 5*time.Minute + 2*duration
+	if t, ok := w.stt.(timeouter); ok {
+		timeout = t.Timeout(duration) // a service with a queue of its own
+	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	return w.stt.Transcribe(ctx, rc, "segment."+seg.Format)

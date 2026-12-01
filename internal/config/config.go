@@ -21,12 +21,15 @@ type Config struct {
 	Transcription TranscriptionConfig `yaml:"transcription"`
 }
 
-// TranscriptionConfig points to a self-hosted, OpenAI-compatible speech
-// service (speaches). An empty URL turns transcription off.
+// TranscriptionConfig points to the speech service: a self-hosted,
+// OpenAI-compatible one (speaches), or the platform's meeting
+// transcription API. An empty URL turns transcription off.
 type TranscriptionConfig struct {
-	URL      string `yaml:"url"`      // e.g. http://whisper:8000
-	Model    string `yaml:"model"`    // Hugging Face model id
-	Language string `yaml:"language"` // ISO 639-1; empty = autodetect
+	Backend  string `yaml:"backend"`  // "speaches" (default) or "platform"
+	URL      string `yaml:"url"`      // speaches: http://whisper:8000; platform: its API domain
+	Model    string `yaml:"model"`    // speaches: Hugging Face model id
+	Key      string `yaml:"key"`      // platform: its API key; better as VOCALA_STT_KEY
+	Language string `yaml:"language"` // ISO 639-1; empty = autodetect (speaches) or ru (platform)
 }
 
 // StorageConfig selects where finished files (recordings) are kept.
@@ -223,6 +226,12 @@ func envOverrides(cfg *Config) {
 	}
 	if v := os.Getenv("VOCALA_STT_MODEL"); v != "" {
 		cfg.Transcription.Model = v
+	}
+	if v := os.Getenv("VOCALA_STT_BACKEND"); v != "" {
+		cfg.Transcription.Backend = v
+	}
+	if v := os.Getenv("VOCALA_STT_KEY"); v != "" {
+		cfg.Transcription.Key = v
 	}
 	if v, ok := os.LookupEnv("VOCALA_STT_LANGUAGE"); ok {
 		cfg.Transcription.Language = v
