@@ -682,6 +682,13 @@ function openVoiceChannel(channelID, channelName) {
 
 let chatOnlyChannelID = null;
 
+// channelURLName: a meeting shows its title but its address is the
+// channel's name, which the server resolves after a reload.
+function channelURLName(channelID, channelName) {
+    const m = typeof meetingChannels !== 'undefined' && meetingChannels.get(Number(channelID));
+    return m ? m.Name : channelName;
+}
+
 function joinChannel(channelID, channelName, opts) {
     if (currentChannelID === channelID && !opts?.forceHuddle) return;
 
@@ -734,7 +741,7 @@ function joinChannel(channelID, channelName, opts) {
 
     // Update URL to permanent link
     if (!window.VOCALA_GUEST_CHANNEL) {
-        history.pushState({ channelID, channelName }, '', '/channels/' + encodeURIComponent(channelName));
+        history.pushState({ channelID, channelName }, '', '/channels/' + encodeURIComponent(channelURLName(channelID, channelName)));
     }
 
     // Close sidebar on mobile and update mobile header
@@ -3940,7 +3947,7 @@ function returnToActiveCall() {
     const item = document.querySelector(`[data-channel-id="${activeCallChannelID}"]`);
     if (item) item.classList.add('bg-vc-hover/50');
     if (!window.VOCALA_GUEST_CHANNEL && activeCallChannelName) {
-        history.pushState({ channelID: activeCallChannelID, channelName: activeCallChannelName }, '', '/channels/' + encodeURIComponent(activeCallChannelName));
+        history.pushState({ channelID: activeCallChannelID, channelName: activeCallChannelName }, '', '/channels/' + encodeURIComponent(channelURLName(activeCallChannelID, activeCallChannelName)));
     }
     const mobileChName = document.getElementById('mobile-channel-name');
     if (mobileChName && activeCallChannelName) mobileChName.textContent = activeCallChannelName;

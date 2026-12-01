@@ -117,7 +117,7 @@
             <div class="px-5 py-3 border-b border-vc-border"><h2 class="font-semibold">Changes</h2></div>
             <table class="w-full text-sm">
                 {{range .Log}}
-                <tr class="border-b border-vc-border/50"><td class="px-5 py-2 text-vc-muted whitespace-nowrap">{{.At.Format "2006-01-02 15:04"}}</td>
+                <tr class="border-b border-vc-border"><td class="px-5 py-2 text-vc-muted whitespace-nowrap">{{.At.Format "2006-01-02 15:04"}}</td>
                     <td class="py-2">{{.By}}</td><td class="py-2 font-mono text-xs">{{.Key}}</td><td class="px-5 py-2">{{.Old}} → {{.New}}</td></tr>
                 {{end}}
             </table>

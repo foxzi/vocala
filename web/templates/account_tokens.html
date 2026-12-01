@@ -51,7 +51,7 @@
             <table class="w-full text-sm">
                 <thead><tr class="text-left text-xs text-vc-muted border-b border-vc-border"><th class="px-5 py-2">Label</th><th>Created</th><th>Expires</th><th>Last used</th><th></th></tr></thead>
                 {{range .Tokens}}
-                <tr class="border-b border-vc-border/50 {{if or .Revoked ($.Now.After .ExpiresAt)}}text-vc-muted{{end}}">
+                <tr class="border-b border-vc-border {{if or .Revoked ($.Now.After .ExpiresAt)}}text-vc-muted{{end}}">
                     <td class="px-5 py-2">{{.Label}}</td>
                     <td>{{.CreatedAt.Format "2006-01-02"}}</td>
                     <td>{{.ExpiresAt.Format "2006-01-02"}}</td>
