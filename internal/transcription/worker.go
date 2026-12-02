@@ -208,6 +208,10 @@ func (w *Worker) process(ctx context.Context, id int64) error {
 			seg.DurationMs = r.EndedAt - r.StartedAt
 		}
 		res, ok := done[seg.ID]
+		if !ok && seg.AudioDeleted {
+			// Retention removed the track before the transcript was made.
+			res, ok = segmentResult{skipped: "was removed before it was transcribed"}, true
+		}
 		if !ok {
 			phrases, err := w.transcribeSegment(ctx, seg)
 			switch {
@@ -216,6 +220,9 @@ func (w *Worker) process(ctx context.Context, id int64) error {
 				// transcript of everyone else.
 				logger.Warn("transcription: recording %d: segment %d skipped: %v", id, seg.ID, err)
 				res = segmentResult{skipped: "could not be transcribed"}
+				if err := w.rec.MarkIncomplete(id, "transcript_skipped"); err != nil {
+					logger.Error("transcription: mark %d incomplete: %v", id, err)
+				}
 			case err != nil:
 				return fmt.Errorf("segment %d: %w", seg.ID, err)
 			default:
@@ -237,13 +244,19 @@ func (w *Worker) process(ctx context.Context, id int64) error {
 		}
 	}
 
+	merged := Merge(lines)
 	path := filepath.Join(w.tmpDir, fmt.Sprintf("%d.md", id))
-	if err := os.WriteFile(path, []byte(Render(r, lines, skipped)), 0o640); err != nil {
+	if err := os.WriteFile(path, []byte(Render(r, merged, skipped)), 0o640); err != nil {
 		return err
 	}
 	if err := w.rec.StoreTranscript(ctx, id, path); err != nil {
 		os.Remove(path)
 		return fmt.Errorf("%w: store transcript: %v", errStorage, err)
+	}
+	// After the transcript is stored: search must not find text of a
+	// recording whose transcript is not there.
+	if err := w.rec.StoreTranscriptLines(id, StoredLines(merged)); err != nil {
+		return err
 	}
 	if w.onReady != nil {
 		w.onReady(r)

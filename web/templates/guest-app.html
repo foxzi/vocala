@@ -41,7 +41,7 @@
     window.VOCALA_GUEST_TOKEN = {{toJSON .GuestToken}};
     window.VOCALA_GUEST_CHANNEL_NAME = {{toJSON .ChannelName}};
     window.VOCALA_RECORDING = {{.RecordingEnabled}};
-    window.VOCALA_RECORDING_DAYS = {{.RecordingRetentionDays}};
+    window.VOCALA_AUDIO_DAYS = {{.AudioRetentionDays}};
     window.VOCALA_TRANSCRIPTION = {{.TranscriptionEnabled}};
 </script>
 <script src="/static/js/recording.js?v={{.CacheBust}}"></script>

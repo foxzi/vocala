@@ -4,14 +4,30 @@
 
 let recordingState = { active: false };
 let recordingTicker = null;
+// Whether this user may start/stop recording in the current call: the
+// server's recording policy, sent on joining (ADR-0002 §1). Hidden until
+// it arrives.
+let recordingCanRecord = false;
 
 function recordingEnabled() {
     return !!window.VOCALA_RECORDING;
 }
 
 function recordingKeptFor() {
-    const days = Number(window.VOCALA_RECORDING_DAYS) || 0;
-    return days > 0 ? ` and is kept for ${days} days` : '';
+    const days = Number(window.VOCALA_AUDIO_DAYS) || 0;
+    return days > 0 ? `. The audio is kept for ${days} days, the transcript longer` : '';
+}
+
+function handleRecordingPolicy(msg) {
+    if (msg.channel_id !== activeCallChannelID && msg.channel_id !== currentChannelID) return;
+    recordingCanRecord = !!msg.can_record;
+    renderRecordingState();
+}
+
+function handleRecordingError(msg) {
+    if (msg.error === 'recording_forbidden' || msg.error === 'recording_disabled') {
+        showRecordingNotice(msg.text || 'You cannot record this call');
+    }
 }
 
 function recordButtonHTML() {
@@ -49,7 +65,7 @@ async function toggleRecording() {
         return;
     }
     const ok = await confirmModal(
-        `Start recording this call?\nEveryone in the call will see that it is being recorded. The recording is available to the channel members and to everyone who speaks in it${recordingKeptFor()}.`,
+        `Start recording this call?\nEveryone in the call will see that it is being recorded. The recording is available to the channel members and to everyone in the call${recordingKeptFor()}.`,
         { okText: 'Start recording' });
     if (ok) sendWS({ type: 'recording_start' });
 }
@@ -108,6 +124,8 @@ function renderRecordingState() {
     }
     const btn = document.getElementById('record-btn');
     if (btn) {
+        btn.classList.toggle('hidden', !recordingCanRecord);
+        btn.classList.toggle('flex', recordingCanRecord);
         btn.title = active ? 'Stop recording' : 'Start recording';
         btn.classList.toggle('bg-vc-red/20', active);
         btn.classList.toggle('text-vc-red', active);
@@ -257,11 +275,40 @@ function renderRecordingsList(body, recordings) {
 
 // recordingChannelLabel names where a recording was made, for My recordings.
 function recordingChannelLabel(rec) {
+    const gone = rec.channel_deleted ? ' (removed)' : '';
     switch (rec.channel_kind) {
-        case 'channel': return `#${rec.channel_name}`;
+        case 'public':
+        case 'private': return rec.channel_name ? `#${rec.channel_name}${gone}` : `Removed channel`;
         case 'dm': return 'Direct call';
+        case 'meeting': return `Meeting: ${rec.channel_name || 'untitled'}`;
         case 'group': return 'Group call';
-        default: return 'Deleted channel';
+        default: return 'Removed channel';
+    }
+}
+
+const incompleteReasons = {
+    dropped_packets: 'some audio was lost on a busy server',
+    disk_errors: 'some audio could not be written',
+    transcript_skipped: 'a track could not be transcribed',
+};
+
+function canDeleteRecording(rec) {
+    return !!window.VOCALA_IS_ADMIN || (rec.started_by_id > 0 && rec.started_by_id === Number(window.VOCALA_USER_ID));
+}
+
+async function deleteRecording(rec, card) {
+    const ok = await confirmModal('Delete this recording with its audio and transcript? This cannot be undone.', { okText: 'Delete', danger: true });
+    if (!ok) return;
+    const form = new FormData();
+    form.append('recording_id', rec.id);
+    form.append('csrf_token', getCSRFToken());
+    try {
+        const res = await fetch('/api/recordings/delete', { method: 'POST', body: form, credentials: 'same-origin' });
+        if (!res.ok) throw new Error(await res.text() || `HTTP ${res.status}`);
+        card.remove();
+    } catch (err) {
+        console.error('Failed to delete recording:', err);
+        showRecordingNotice(`Could not delete: ${err.message}`);
     }
 }
 
@@ -271,10 +318,15 @@ function renderRecording(rec, showChannel) {
 
     const started = new Date(rec.started_at);
     const duration = rec.ended_at ? formatRecordingDuration(rec.ended_at - rec.started_at) : '';
-    const statusBadge = {
+    let statusBadge = {
         recording: '<span class="px-1.5 py-0.5 rounded bg-vc-red/20 text-vc-red text-[11px]">recording…</span>',
         failed: '<span class="px-1.5 py-0.5 rounded bg-vc-yellow/20 text-vc-yellow text-[11px]" title="Some audio could not be saved">partly saved</span>',
     }[rec.status] || '';
+    if (!statusBadge && rec.incomplete && rec.incomplete.length) {
+        const why = rec.incomplete.map(r => incompleteReasons[r] || r).join('; ');
+        statusBadge = `<span class="px-1.5 py-0.5 rounded bg-vc-yellow/20 text-vc-yellow text-[11px]" title="${escapeHTML(why)}">partly recorded</span>`;
+    }
+    const starter = rec.started_by_id > 0 ? `started by ${escapeHTML(rec.started_by)}` : 'recorded automatically';
 
     card.innerHTML = `
         <div class="flex flex-wrap items-baseline gap-x-2 gap-y-1">
@@ -282,26 +334,57 @@ function renderRecording(rec, showChannel) {
             <span class="${showChannel ? '' : 'font-medium text-vc-text'}">${escapeHTML(started.toLocaleString())}</span>
             ${duration ? `<span class="text-xs">${duration}</span>` : ''}
             ${statusBadge}
-            <span class="text-xs ml-auto">started by ${escapeHTML(rec.started_by)}</span>
+            <span class="text-xs ml-auto">${starter}</span>
+            ${rec.status !== 'recording' && canDeleteRecording(rec) ? '<button data-act="delete" class="text-xs text-vc-red hover:underline" title="Delete the recording">Delete</button>' : ''}
         </div>
         <div class="mt-2 space-y-2" data-segments></div>
     `;
+    card.querySelector('[data-act="delete"]')?.addEventListener('click', () => deleteRecording(rec, card));
     const list = card.querySelector('[data-segments]');
+    const withAudio = rec.segments.filter(s => !s.audio_deleted);
     if (rec.status === 'recording') {
         list.innerHTML = '<div class="text-xs">The call is still being recorded.</div>';
     } else if (!rec.segments.length) {
         list.innerHTML = '<div class="text-xs">No audio was captured.</div>';
+    } else if (rec.audio_deleted || (!withAudio.length && rec.mix_status !== 'ready')) {
+        list.innerHTML = `<div class="text-xs">The audio was kept for ${Number(window.VOCALA_AUDIO_DAYS) || 'a few'} days and is gone; the transcript stays.</div>`;
     }
     if (rec.status !== 'recording') {
-        for (const seg of rec.segments) {
-            list.appendChild(renderSegment(rec, seg));
+        if (rec.mix_status === 'ready') {
+            list.appendChild(renderMix(rec));
         }
-        // A partly saved recording is transcribed once the rest is stored.
-        if (window.VOCALA_TRANSCRIPTION && rec.segments.length && rec.status === 'ready') {
+        // Once mixed, single voices are for admins only (the server agrees).
+        if (rec.mix_status !== 'ready' || window.VOCALA_IS_ADMIN) {
+            for (const seg of withAudio) {
+                list.appendChild(renderSegment(rec, seg));
+            }
+        }
+        // A partly saved recording is transcribed once the rest is stored;
+        // a transcript is made from the tracks, so not once they are gone.
+        if (window.VOCALA_TRANSCRIPTION && rec.segments.length && rec.status === 'ready'
+            && (withAudio.length || rec.transcript_status === 'ready' || rec.transcript_status === 'pending' || rec.transcript_status === 'running')) {
             card.appendChild(renderTranscriptBlock(rec));
         }
     }
     return card;
+}
+
+function audioLinks(src) {
+    return window.VOCALA_IS_ADMIN
+        ? `<a href="${src}&download=1" class="text-xs text-vc-accent hover:underline flex-shrink-0">Download</a>`
+        : '';
+}
+
+function renderMix(rec) {
+    const src = `/api/recordings/audio?recording_id=${rec.id}&mix=1`;
+    const row = document.createElement('div');
+    row.className = 'flex flex-col sm:flex-row sm:items-center gap-1 sm:gap-3';
+    row.innerHTML = `
+        <div class="sm:w-40 flex-shrink-0 text-vc-text">Whole call</div>
+        <audio controls preload="none" class="w-full h-9 min-w-0" src="${src}"></audio>
+        ${audioLinks(src)}
+    `;
+    return row;
 }
 
 // --- Transcript ---
@@ -378,7 +461,7 @@ function renderSegment(rec, seg) {
             <div class="text-[11px]">from ${formatRecordingDuration(seg.started_at - rec.started_at)} · ${formatRecordingDuration(seg.duration_ms)}</div>
         </div>
         <audio controls preload="none" class="w-full h-9 min-w-0" src="${src}"></audio>
-        <a href="${src}" download class="text-xs text-vc-accent hover:underline flex-shrink-0">Download</a>
+        ${audioLinks(src)}
     `;
     return row;
 }

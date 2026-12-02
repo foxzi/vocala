@@ -58,10 +58,17 @@ type LocalStorageConfig struct {
 
 // RecordingConfig controls server-side call recording.
 type RecordingConfig struct {
-	Enabled       bool   `yaml:"enabled"`
-	TmpDir        string `yaml:"tmp_dir"`        // files being written; default <storage.local.dir>/tmp
-	MaxHours      int    `yaml:"max_hours"`      // stop a forgotten recording; 0 = no limit
-	RetentionDays int    `yaml:"retention_days"` // 0 = keep forever
+	Enabled  bool   `yaml:"enabled"`
+	TmpDir   string `yaml:"tmp_dir"`   // files being written; default <storage.local.dir>/tmp
+	MaxHours int    `yaml:"max_hours"` // stop a forgotten recording; 0 = no limit; a hard ceiling
+	// RetentionDays is the pre-0.9 setting: read as the transcripts'
+	// retention (settings: transcript_retention_days), with a warning.
+	RetentionDays int `yaml:"retention_days"`
+	// Settings are the defaults of the admin's settings (ADR-0002 §0), by
+	// key (e.g. audio_retention_days: "7"); Locked keys cannot be changed
+	// in the web interface.
+	Settings map[string]string `yaml:"settings"`
+	Locked   []string          `yaml:"locked"`
 }
 
 type ServerConfig struct {
@@ -155,9 +162,8 @@ func Default() *Config {
 		Recording: RecordingConfig{
 			// Off until the admin turns it on: recording people's
 			// voices is a decision for the server's owner.
-			Enabled:       false,
-			MaxHours:      4,
-			RetentionDays: 30,
+			Enabled:  false,
+			MaxHours: 4,
 		},
 		Transcription: TranscriptionConfig{
 			Model:    "Systran/faster-whisper-medium",

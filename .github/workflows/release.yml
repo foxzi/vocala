@@ -59,7 +59,7 @@ jobs:
       - name: Build binary
         if: steps.ver.outputs.skip != 'true'
         run: |
-          CGO_ENABLED=1 GOARCH=amd64 go build \
+          CGO_ENABLED=1 GOARCH=amd64 go build -tags sqlite_fts5 \
             -ldflags "-X main.version=${{ steps.ver.outputs.version }}" \
             -o vocala ./cmd/server/
 

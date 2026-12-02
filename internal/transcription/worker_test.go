@@ -13,6 +13,7 @@ import (
 
 	"github.com/foxzi/vocala/internal/database"
 	"github.com/foxzi/vocala/internal/recording"
+	"github.com/foxzi/vocala/internal/settings"
 	"github.com/foxzi/vocala/internal/speech"
 	"github.com/foxzi/vocala/internal/storage"
 	"github.com/pion/rtp"
@@ -57,7 +58,7 @@ func newManager(t *testing.T) *recording.Manager {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := recording.NewManager(database.DB, blobs, recording.Config{TmpDir: filepath.Join(dir, "storage", "tmp")})
+	m, err := recording.NewManager(database.DB, blobs, recording.Config{TmpDir: filepath.Join(dir, "storage", "tmp"), Policy: keepAll})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -314,7 +315,7 @@ func TestStorageOutageIsNotAnAttempt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := recording.NewManager(database.DB, failingOpen{local}, recording.Config{TmpDir: filepath.Join(dir, "storage", "tmp")})
+	m, err := recording.NewManager(database.DB, failingOpen{local}, recording.Config{TmpDir: filepath.Join(dir, "storage", "tmp"), Policy: keepAll})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -350,7 +351,7 @@ func TestLastingStorageErrorCountsAsAttempt(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := recording.NewManager(database.DB, failingOpen{local}, recording.Config{TmpDir: filepath.Join(dir, "storage", "tmp")})
+	m, err := recording.NewManager(database.DB, failingOpen{local}, recording.Config{TmpDir: filepath.Join(dir, "storage", "tmp"), Policy: keepAll})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -395,4 +396,12 @@ func TestUnsupportedSegmentIsSkipped(t *testing.T) {
 		!strings.Contains(string(md), "Maria: Привет") {
 		t.Fatalf("transcript:\n%s", md)
 	}
+}
+
+// keepAll is the default policy without the shortest-recording rule:
+// test calls last a second.
+func keepAll() settings.Policy {
+	p := settings.Defaults()
+	p.MinSpeechSeconds = 0
+	return p
 }

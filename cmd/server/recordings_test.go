@@ -7,14 +7,24 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/foxzi/vocala/internal/auth"
 	"github.com/foxzi/vocala/internal/database"
 	"github.com/foxzi/vocala/internal/recording"
+	"github.com/foxzi/vocala/internal/settings"
 	"github.com/foxzi/vocala/internal/storage"
 	"github.com/pion/rtp"
 )
+
+// keepAll is the default policy without the shortest-recording rule:
+// test calls last a second.
+func keepAll() settings.Policy {
+	p := settings.Defaults()
+	p.MinSpeechSeconds = 0
+	return p
+}
 
 // recordGroupCall records bob speaking in a group call started by alice,
 // then removes the call's channel, as the hourly cleanup does.
@@ -27,7 +37,7 @@ func recordGroupCall(t *testing.T) (recID, segID int64) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	m, err := recording.NewManager(database.DB, blobs, recording.Config{TmpDir: filepath.Join(dir, "tmp")})
+	m, err := recording.NewManager(database.DB, blobs, recording.Config{TmpDir: filepath.Join(dir, "tmp"), Policy: keepAll})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +97,7 @@ func TestParticipantsKeepRecordingsOfDeletedChannels(t *testing.T) {
 	w := get(&auth.User{ID: 2}, handleRecordings, "/api/recordings?mine=1", nil)
 	var list []recording.Recording
 	json.Unmarshal(w.Body.Bytes(), &list)
-	if len(list) != 1 || list[0].ChannelKind != "deleted" {
+	if len(list) != 1 || !list[0].ChannelDeleted {
 		t.Errorf("My recordings of bob = %+v", list)
 	}
 	w = get(&auth.User{ID: 3}, handleRecordings, "/api/recordings?mine=1", nil)
@@ -154,33 +164,25 @@ func TestAdminSeesDMRecordings(t *testing.T) {
 	}
 }
 
-func TestETagMatches(t *testing.T) {
-	for header, want := range map[string]bool{
-		`"seg-1"`: true, `W/"seg-1"`: true, `"x", "seg-1"`: true, `*`: true,
-		`"seg-10"`: false, ``: false,
-	} {
-		if got := etagMatches(header, `"seg-1"`); got != want {
-			t.Errorf("etagMatches(%q) = %v, want %v", header, got, want)
-		}
-	}
-}
-
-func TestAudioETag(t *testing.T) {
+// Audio is never cached, and only admins get it as a file to save.
+func TestAudioNoStoreAndDownload(t *testing.T) {
 	recID, segID := recordGroupCall(t)
 	audio := fmt.Sprintf("/api/recordings/audio?recording_id=%d&segment_id=%d", recID, segID)
 	bob := &auth.User{ID: 2}
 	w := get(bob, handleRecordingAudio, audio, nil)
-	etag := w.Header().Get("ETag")
-	if w.Code != http.StatusOK || etag == "" {
-		t.Fatalf("first GET: %d, ETag %q", w.Code, etag)
+	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("participant: %d, Cache-Control %q", w.Code, w.Header().Get("Cache-Control"))
 	}
-	w = get(bob, handleRecordingAudio, audio, http.Header{"If-None-Match": {etag}})
-	if w.Code != http.StatusNotModified || w.Body.Len() != 0 {
-		t.Errorf("revalidation: %d with %d bytes, want 304 and no body", w.Code, w.Body.Len())
+	if w := get(bob, handleRecordingAudio, audio+"&download=1", nil); w.Code != http.StatusForbidden {
+		t.Errorf("participant download: %d, want 403", w.Code)
 	}
-	// A cached copy does not bypass the access check.
-	if w := get(&auth.User{ID: 3}, handleRecordingAudio, audio, http.Header{"If-None-Match": {etag}}); w.Code != http.StatusForbidden {
-		t.Errorf("stranger with an ETag: %d, want 403", w.Code)
+	admin := &auth.User{ID: 9, IsAdmin: true}
+	w = get(admin, handleRecordingAudio, audio+"&download=1", nil)
+	if w.Code != http.StatusOK || !strings.HasPrefix(w.Header().Get("Content-Disposition"), "attachment") {
+		t.Errorf("admin download: %d, %q", w.Code, w.Header().Get("Content-Disposition"))
+	}
+	if w := get(&auth.User{ID: 3}, handleRecordingAudio, audio, nil); w.Code != http.StatusForbidden {
+		t.Errorf("stranger: %d, want 403", w.Code)
 	}
 }
 

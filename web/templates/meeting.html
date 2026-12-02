@@ -1,0 +1,69 @@
+{{template "layout.html" .}}
+{{define "content"}}
+<div class="flex items-center justify-center min-h-screen px-4">
+    <div class="w-full max-w-sm p-8 bg-vc-sidebar rounded-2xl border border-vc-border shadow-2xl">
+        <div class="text-center mb-6">
+            <div class="inline-flex items-center justify-center w-16 h-16 rounded-2xl bg-vc-accent/20 mb-4">
+                <svg class="w-8 h-8 text-vc-accent" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 10l4.553-2.276A1 1 0 0121 8.618v6.764a1 1 0 01-1.447.894L15 14M5 18h8a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z"/>
+                </svg>
+            </div>
+            {{if .Ended}}
+            <h1 class="text-2xl font-bold">Meeting has ended</h1>
+            <p class="text-vc-muted text-sm mt-2">If you took part, its recording is under <span class="text-vc-text">My recordings</span> after you sign in.</p>
+            {{else if .Title}}
+            <h1 class="text-2xl font-bold break-words">{{.Title}}</h1>
+            <p class="text-vc-muted text-sm mt-1">You're invited to a meeting</p>
+            {{else}}
+            <h1 class="text-2xl font-bold">Meeting</h1>
+            {{end}}
+        </div>
+
+        {{if .Error}}
+        <div class="mb-4 p-3 bg-vc-red/20 border border-vc-red/30 rounded-lg text-sm text-vc-red fade-in">{{.Error}}</div>
+        {{end}}
+
+        {{if .Next}}
+        {{if .RecordingEnabled}}
+        <div class="mb-4 p-3 rounded-lg text-sm border {{if .Recording}}bg-vc-red/10 border-vc-red/30 text-vc-text{{else}}bg-vc-yellow/10 border-vc-yellow/30 text-vc-text{{end}}">
+            {{if .Recording}}
+            <span class="font-semibold text-vc-red">This meeting is being recorded.</span>
+            {{else}}
+            <span class="font-semibold">This meeting may be recorded.</span>
+            {{end}}
+            Your voice and what you say may be saved and transcribed. You can keep your microphone off.
+        </div>
+        {{end}}
+
+        {{if .SignedIn}}
+        <form method="POST" action="/m/{{.Token}}">
+            <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+            <input type="hidden" name="action" value="join">
+            <button class="w-full py-2.5 bg-vc-accent hover:bg-vc-accent/80 text-white font-medium rounded-lg transition">Join as {{.SignedIn}}</button>
+        </form>
+        {{else}}
+        <a href="/login?next={{.Next}}" class="block w-full py-2.5 mb-4 text-center bg-vc-accent hover:bg-vc-accent/80 text-white font-medium rounded-lg transition">
+            Sign in and join
+        </a>
+        {{end}}
+
+        {{if and .GuestsAllowed (not .SignedIn)}}
+        <div class="flex items-center gap-3 my-4 text-xs text-vc-muted"><div class="flex-1 h-px bg-vc-border"></div>or<div class="flex-1 h-px bg-vc-border"></div></div>
+        <form method="POST" action="/m/{{.Token}}" class="space-y-3">
+            <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+            <div>
+                <label class="block text-sm font-medium text-vc-muted mb-1.5">Join as a guest</label>
+                <input type="text" name="guest_name" required minlength="1" maxlength="30"
+                    class="w-full px-4 py-2.5 bg-vc-bg border border-vc-border rounded-lg text-vc-text placeholder-vc-muted focus:outline-none focus:border-vc-accent focus:ring-1 focus:ring-vc-accent transition"
+                    placeholder="Your name">
+            </div>
+            <button type="submit" class="w-full py-2.5 bg-vc-channel hover:bg-vc-hover text-vc-text font-medium rounded-lg transition border border-vc-border">
+                Join as guest
+            </button>
+            <p class="text-xs text-vc-muted">Others will see you as "your name (guest)".</p>
+        </form>
+        {{end}}
+        {{end}}
+    </div>
+</div>
+{{end}}

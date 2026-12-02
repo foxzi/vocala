@@ -1,0 +1,144 @@
+{{template "layout.html" .}}
+{{define "content"}}
+<div class="min-h-screen p-4 md:p-6">
+    <div class="max-w-4xl mx-auto">
+        <div class="flex flex-wrap items-center justify-between gap-3 mb-6">
+            <div>
+                <h1 class="text-2xl font-bold">Recording</h1>
+                <p class="text-sm text-vc-muted">Who records, how long recordings are kept, meetings and the API</p>
+            </div>
+            <div class="flex gap-2">
+                <a href="/admin" class="px-4 py-2 bg-vc-channel hover:bg-vc-hover text-vc-text text-sm font-medium rounded-lg transition border border-vc-border">Users</a>
+                <a href="/" class="px-4 py-2 bg-vc-channel hover:bg-vc-hover text-vc-text text-sm font-medium rounded-lg transition border border-vc-border">Back to App</a>
+            </div>
+        </div>
+
+        {{if .Flash}}<div class="mb-4 p-3 bg-vc-green/20 border border-vc-green/30 rounded-lg text-sm text-vc-green fade-in">{{.Flash}}</div>{{end}}
+        {{if .Error}}<div class="mb-4 p-3 bg-vc-red/20 border border-vc-red/30 rounded-lg text-sm text-vc-red fade-in">{{.Error}}</div>{{end}}
+
+        {{if not .Enabled}}
+        <div class="mb-6 p-4 bg-vc-yellow/10 border border-vc-yellow/30 rounded-lg text-sm">
+            Recording is off in config.yaml (<code>recording.enabled</code>). The settings below apply once it is on.
+        </div>
+        {{end}}
+
+        {{if .FirstCleanup}}
+        <div class="mb-6 p-4 bg-vc-yellow/10 border border-vc-yellow/30 rounded-xl text-sm">
+            <div class="font-semibold mb-1">Retention cleanup is waiting for you</div>
+            <p class="text-vc-muted mb-3">This server has recordings from before the retention settings. The first cleanup would remove: <span class="text-vc-text">{{.FirstCleanup}}</span>. It cannot be undone.</p>
+            <form method="POST" action="/admin/recording">
+                <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+                <input type="hidden" name="action" value="arm">
+                <button class="px-4 py-2 bg-vc-red/80 hover:bg-vc-red text-white text-sm font-medium rounded-lg transition">Confirm and start cleanup</button>
+            </form>
+        </div>
+        {{end}}
+
+        {{if .Preview}}
+        <div class="mb-6 p-4 bg-vc-red/10 border border-vc-red/30 rounded-xl text-sm">
+            <div class="font-semibold mb-1">These settings delete more right away</div>
+            <p class="text-vc-muted mb-3">Saving them removes: <span class="text-vc-text">{{.Preview.Effect}}</span>. It cannot be undone.</p>
+            <form method="POST" action="/admin/recording" class="flex gap-2">
+                <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+                <input type="hidden" name="confirm" value="1">
+                {{range $k, $v := .Preview.Fields}}<input type="hidden" name="{{$k}}" value="{{$v}}"><input type="hidden" name="{{$k}}__present" value="1">{{end}}
+                <button class="px-4 py-2 bg-vc-red/80 hover:bg-vc-red text-white text-sm font-medium rounded-lg transition">Save and delete</button>
+                <a href="/admin/recording" class="px-4 py-2 bg-vc-channel hover:bg-vc-hover text-sm rounded-lg border border-vc-border">Cancel</a>
+            </form>
+        </div>
+        {{end}}
+
+        <form method="POST" action="/admin/recording" class="space-y-6">
+            <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+
+            <div class="bg-vc-sidebar rounded-xl border border-vc-border overflow-hidden">
+                <div class="px-5 py-3 border-b border-vc-border"><h2 class="font-semibold">Who can record</h2>
+                    <p class="text-xs text-vc-muted">Guests never can. Automatic recording starts when the first person joins the call; everyone sees the REC indicator.</p></div>
+                <div class="divide-y divide-vc-border">
+                    {{range .Kinds}}
+                    <div class="px-5 py-3 flex flex-wrap items-center gap-3">
+                        <div class="w-40 text-sm text-vc-text">{{.Title}}</div>
+                        <select name="{{.WhoKey}}" {{if .WhoLocked}}disabled{{end}} class="px-3 py-1.5 bg-vc-bg border border-vc-border rounded-lg text-sm">
+                            <option value="admin" {{if eq .Who "admin"}}selected{{end}}>Admins</option>
+                            <option value="member" {{if eq .Who "member"}}selected{{end}}>Any participant</option>
+                            <option value="nobody" {{if eq .Who "nobody"}}selected{{end}}>Nobody</option>
+                        </select>
+                        <label class="flex items-center gap-1.5 text-sm text-vc-muted">
+                            {{if not .AutoLocked}}<input type="hidden" name="{{.AutoK}}__present" value="1">{{end}}
+                            <input type="checkbox" name="{{.AutoK}}" {{if .Auto}}checked{{end}} {{if .AutoLocked}}disabled{{end}}> record automatically
+                        </label>
+                        {{if or .WhoLocked .AutoLocked}}<span class="text-xs text-vc-muted">(locked in config.yaml)</span>{{end}}
+                    </div>
+                    {{end}}
+                </div>
+            </div>
+
+
+            <div class="bg-vc-sidebar rounded-xl border border-vc-border overflow-hidden">
+                <div class="px-5 py-3 border-b border-vc-border"><h2 class="font-semibold">Keeping recordings</h2>
+                    <p class="text-xs text-vc-muted">Participant tracks go after their hours once the transcript and the mixed file are ready (and after the audio days in any case); the mixed file after the audio days. 0 days — keep forever; 0 hours — as soon as they are ready. Shorter recordings are removed when they stop.</p></div>
+                <div class="divide-y divide-vc-border">{{template "setting-rows" .Retention}}</div>
+            </div>
+
+            <div class="bg-vc-sidebar rounded-xl border border-vc-border overflow-hidden">
+                <div class="px-5 py-3 border-b border-vc-border"><h2 class="font-semibold">Meetings by link</h2></div>
+                <div class="divide-y divide-vc-border">{{template "setting-rows" .Meetings}}</div>
+            </div>
+
+            <div class="bg-vc-sidebar rounded-xl border border-vc-border overflow-hidden">
+                <div class="px-5 py-3 border-b border-vc-border"><h2 class="font-semibold">API for the platform's agent</h2>
+                    <p class="text-xs text-vc-muted">People create personal tokens under Settings → API tokens; a token reads only what its owner sees, never with admin rights.{{if not .SearchAvailable}} Search is unavailable: this build has no full-text index.{{end}}</p></div>
+                <div class="divide-y divide-vc-border">{{template "setting-rows" .API}}</div>
+            </div>
+
+            <button class="px-5 py-2 bg-vc-accent hover:bg-vc-accent/80 text-white text-sm font-medium rounded-lg transition">Save settings</button>
+        </form>
+
+        <div class="mt-6 bg-vc-sidebar rounded-xl border border-vc-border overflow-hidden">
+            <div class="px-5 py-3 border-b border-vc-border flex items-center justify-between">
+                <h2 class="font-semibold">State</h2>
+                <form method="POST" action="/admin/recording">
+                    <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+                    <input type="hidden" name="action" value="check">
+                    <button class="px-3 py-1 text-xs bg-vc-channel hover:bg-vc-hover rounded-lg border border-vc-border">Check speech service</button>
+                </form>
+            </div>
+            <dl class="px-5 py-3 grid grid-cols-2 gap-y-1 text-sm">
+                <dt class="text-vc-muted">Transcription</dt><dd>{{if .Transcription}}on, {{.TranscriptQueue}} waiting{{else}}off (transcription.url){{end}}</dd>
+                <dt class="text-vc-muted">Mixing</dt><dd>{{if .Mixing}}on, {{.MixQueue}} waiting{{else if not .FFmpeg}}off: ffmpeg is not installed{{else}}off{{end}}</dd>
+                <dt class="text-vc-muted">Longest recording</dt><dd>{{if .MaxHours}}{{.MaxHours}} h (config.yaml){{else}}no limit{{end}}</dd>
+                {{if .DiskUsage}}<dt class="text-vc-muted">Recordings on disk</dt><dd>{{.DiskUsage}}</dd>{{end}}
+                <dt class="text-vc-muted">Retention cleanup</dt><dd>{{if .Armed}}hourly{{else}}waiting for confirmation{{end}}</dd>
+            </dl>
+        </div>
+
+        {{if .Log}}
+        <div class="mt-6 bg-vc-sidebar rounded-xl border border-vc-border overflow-hidden">
+            <div class="px-5 py-3 border-b border-vc-border"><h2 class="font-semibold">Changes</h2></div>
+            <table class="w-full text-sm">
+                {{range .Log}}
+                <tr class="border-b border-vc-border"><td class="px-5 py-2 text-vc-muted whitespace-nowrap">{{.At.Format "2006-01-02 15:04"}}</td>
+                    <td class="py-2">{{.By}}</td><td class="py-2 font-mono text-xs">{{.Key}}</td><td class="px-5 py-2">{{.Old}} → {{.New}}</td></tr>
+                {{end}}
+            </table>
+        </div>
+        {{end}}
+    </div>
+</div>
+{{end}}
+
+{{define "setting-rows"}}
+{{range .}}
+<div class="px-5 py-3 flex flex-wrap items-center gap-3">
+    <label class="w-64 text-sm text-vc-text" for="s-{{.Key}}">{{.Label}}</label>
+    {{if .Bool}}
+    {{if not .Locked}}<input type="hidden" name="{{.Key}}__present" value="1">{{end}}
+    <input id="s-{{.Key}}" type="checkbox" name="{{.Key}}" {{if eq .Value "true"}}checked{{end}} {{if .Locked}}disabled{{end}}>
+    {{else}}
+    <input id="s-{{.Key}}" type="number" min="0" name="{{.Key}}" value="{{.Value}}" {{if .Locked}}disabled{{end}}
+        class="w-28 px-3 py-1.5 bg-vc-bg border border-vc-border rounded-lg text-sm">
+    {{end}}
+    {{if .Locked}}<span class="text-xs text-vc-muted">(locked in config.yaml)</span>{{end}}
+</div>
+{{end}}
+{{end}}

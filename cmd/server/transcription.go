@@ -64,6 +64,7 @@ func setupTranscription(m *recording.Manager, tmpDir string) {
 	go stt.Prepare(ctx)
 	go w.Run(ctx)
 	transcriber = w
+	speechCheck = stt.Check
 	logger.Info("transcription: enabled, %s", via)
 }
 
@@ -71,7 +72,11 @@ func setupTranscription(m *recording.Manager, tmpDir string) {
 type speechClient interface {
 	transcription.Transcriber
 	Prepare(ctx context.Context)
+	Check(ctx context.Context) error
 }
+
+// speechCheck asks the speech service whether it answers (admin page).
+var speechCheck func(ctx context.Context) error
 
 // speechService picks the configured speech service; nil without a URL.
 // stateFile keeps the platform's running jobs across restarts.

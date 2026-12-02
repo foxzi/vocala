@@ -297,6 +297,10 @@ function handleWSMessage(msg) {
             if (msg.error === 'access_denied') {
                 alert(msg.text || 'Access denied');
             }
+            if (typeof handleRecordingError === 'function') handleRecordingError(msg);
+            break;
+        case 'recording_policy':
+            handleRecordingPolicy(msg);
             break;
         case 'channel_users':
             updateChannelUsers(msg.channel_id, msg.users || []);
@@ -492,6 +496,7 @@ const channelUsersData = {}; // channelID -> [{Username, ID, Muted, Speaking}, .
 
 function updateChannelUsers(channelID, users) {
     users = (users || []).map(u => u.Muted ? { ...u, Speaking: false } : u);
+    if (typeof rememberCallParticipants === 'function') rememberCallParticipants(channelID, users);
     const container = document.getElementById(`ch-users-${channelID}`);
     const countEl = document.getElementById(`ch-count-${channelID}`);
 
@@ -677,6 +682,13 @@ function openVoiceChannel(channelID, channelName) {
 
 let chatOnlyChannelID = null;
 
+// channelURLName: a meeting shows its title but its address is the
+// channel's name, which the server resolves after a reload.
+function channelURLName(channelID, channelName) {
+    const m = typeof meetingChannels !== 'undefined' && meetingChannels.get(Number(channelID));
+    return m ? m.Name : channelName;
+}
+
 function joinChannel(channelID, channelName, opts) {
     if (currentChannelID === channelID && !opts?.forceHuddle) return;
 
@@ -729,7 +741,7 @@ function joinChannel(channelID, channelName, opts) {
 
     // Update URL to permanent link
     if (!window.VOCALA_GUEST_CHANNEL) {
-        history.pushState({ channelID, channelName }, '', '/channels/' + encodeURIComponent(channelName));
+        history.pushState({ channelID, channelName }, '', '/channels/' + encodeURIComponent(channelURLName(channelID, channelName)));
     }
 
     // Close sidebar on mobile and update mobile header
@@ -757,8 +769,9 @@ function joinChannel(channelID, channelName, opts) {
                 </div>
                 ${recordingIndicatorHTML()}
                 <div class="ml-auto flex items-center gap-2">
+                    ${typeof meetingButtonHTML === 'function' ? meetingButtonHTML(channelID) : ''}
                     ${recordingsButtonHTML(channelID)}
-                    ${window.VOCALA_GUEST_CHANNEL ? '' : `<button onclick="createGuestLink(${channelID})" class="px-3 py-1.5 bg-vc-channel hover:bg-vc-hover text-vc-muted hover:text-vc-text text-xs md:text-sm rounded-lg transition flex-shrink-0 border border-vc-border" title="Generate guest invite link">
+                    ${window.VOCALA_GUEST_CHANNEL || (typeof meetingChannels !== 'undefined' && meetingChannels.has(Number(channelID))) ? '' : `<button onclick="createGuestLink(${channelID})" class="px-3 py-1.5 bg-vc-channel hover:bg-vc-hover text-vc-muted hover:text-vc-text text-xs md:text-sm rounded-lg transition flex-shrink-0 border border-vc-border" title="Generate guest invite link">
                         Guest Link
                     </button>`}
                 </div>
@@ -3511,6 +3524,7 @@ function loadGroupListDebounced() {
 }
 
 function renderGroupList(items) {
+    if (typeof rememberMeetings === 'function') rememberMeetings(items);
     const root = document.getElementById('group-list');
     const section = document.getElementById('group-section');
     if (!root) return;
@@ -3534,8 +3548,9 @@ function renderGroupList(items) {
                 <div class="text-sm font-medium text-vc-text truncate"></div>
             </div>
         `;
-        row.querySelector('.flex-1 > div').textContent = g.Name;
-        row.addEventListener('click', () => openGroupChannel(g.ID, g.Name));
+        const title = g.MeetingTitle || g.Name;
+        row.querySelector('.flex-1 > div').textContent = g.MeetingToken ? `📅 ${title}` : title;
+        row.addEventListener('click', () => openGroupChannel(g.ID, title));
         root.appendChild(row);
     });
     const ids = items.map(g => g.ID);
@@ -3870,6 +3885,7 @@ function renderChannelChatOnly(channelID, displayName, opts) {
                 ${avatar}
                 <h2 class="text-base md:text-xl font-bold truncate flex-1">${safeName}</h2>
                 ${returnPill}
+                ${!isDM && typeof meetingButtonHTML === 'function' ? meetingButtonHTML(channelID) : ''}
                 ${isDM ? '' : recordingsButtonHTML(channelID)}
                 <button onclick="leaveChannel()" class="px-3 py-1.5 bg-vc-channel hover:bg-vc-hover text-vc-muted hover:text-vc-text text-xs md:text-sm rounded-lg transition" title="Close">
                     Close
@@ -3931,7 +3947,7 @@ function returnToActiveCall() {
     const item = document.querySelector(`[data-channel-id="${activeCallChannelID}"]`);
     if (item) item.classList.add('bg-vc-hover/50');
     if (!window.VOCALA_GUEST_CHANNEL && activeCallChannelName) {
-        history.pushState({ channelID: activeCallChannelID, channelName: activeCallChannelName }, '', '/channels/' + encodeURIComponent(activeCallChannelName));
+        history.pushState({ channelID: activeCallChannelID, channelName: activeCallChannelName }, '', '/channels/' + encodeURIComponent(channelURLName(activeCallChannelID, activeCallChannelName)));
     }
     const mobileChName = document.getElementById('mobile-channel-name');
     if (mobileChName && activeCallChannelName) mobileChName.textContent = activeCallChannelName;
@@ -4612,6 +4628,12 @@ function playNextChunk(audio) {
 // ─── Auto-join from URL ───────────────────────────────────────
 
 function autoJoinFromURL() {
+    // A meeting's link lands in its call, not just its chat.
+    const meeting = window.VOCALA_AUTO_JOIN_MEETING;
+    if (meeting && meeting.id) {
+        loadGroupList().finally(() => joinChannel(meeting.id, meeting.title, { forceHuddle: true }));
+        return;
+    }
     const channelName = window.VOCALA_AUTO_JOIN;
     if (!channelName) return;
 
@@ -5142,6 +5164,11 @@ async function openSettings() {
                         <div id="settings-pw-msg" class="hidden text-xs"></div>
                     </div>
                 </div>
+                ${window.VOCALA_RECORDING ? `<div class="border-t border-vc-border pt-3">
+                    <a href="/account/tokens" class="flex items-center justify-between text-sm text-vc-text hover:text-vc-accent">
+                        <span>API tokens</span><span class="text-xs text-vc-muted">for the platform's agent →</span>
+                    </a>
+                </div>` : ''}
             </div>
             <div class="px-4 py-3 border-t border-vc-border flex justify-end">
                 <button onclick="saveSettings()" class="px-4 py-2 bg-vc-accent hover:bg-vc-accent/80 text-white text-sm font-medium rounded-lg transition">

@@ -129,3 +129,23 @@ func TestClean(t *testing.T) {
 		}
 	}
 }
+
+// Loops Whisper makes on noise, from the first recorded calls (01.12.2026).
+func TestCleanRepetitionsAndEmpty(t *testing.T) {
+	for in, want := range map[string]string{
+		"А" + strings.Repeat("а", 200): "",
+		"да да да да да да да":         "",
+		"да да да":                     "да да да",
+		"0":                            "",
+		"0.":                           "",
+		"...":                          "",
+		"15.":                          "15.",
+		"2024":                         "2024",
+		"Ааа, кнопку внизу":            "Ааа, кнопку внизу",
+		"Хорошо, хорошо, хорошо, давай так и сделаем": "Хорошо, хорошо, хорошо, давай так и сделаем",
+	} {
+		if got := Clean(in); got != want {
+			t.Errorf("Clean(%.30q) = %.30q, want %q", in, got, want)
+		}
+	}
+}

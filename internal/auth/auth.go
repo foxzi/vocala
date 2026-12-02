@@ -228,9 +228,11 @@ func SetUserActive(userID int64, active bool) error {
 	if err != nil {
 		return err
 	}
-	// If deactivating, remove all their sessions
+	// Deactivating ends every way in: sessions and API tokens (ADR-0002 §8);
+	// the caller closes a live WebSocket.
 	if !active {
 		database.DB.Exec("DELETE FROM sessions WHERE user_id = ?", userID)
+		revokeUserAPITokens(userID)
 	}
 	return nil
 }

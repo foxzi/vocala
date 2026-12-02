@@ -131,6 +131,19 @@ sudo dpkg -i vocala_NEW_VERSION_amd64.deb
 
 Config at `/etc/vocala/config.yaml` is preserved on upgrade.
 
+**Upgrading to 0.9 with recording on:** back up `/var/lib/vocala` first; `apt install ffmpeg` if the package manager did not (mixing); remove `recording.retention_days` from config.yaml (it now means the transcripts' retention); then open **Admin → Recording**: the first retention pass waits for your confirmation and shows what it would delete.
+
+### Corporate Installation (Authentik)
+
+One Vocala for the company, people sign in with their corporate account:
+
+1. Install the package (0.9+) and nginx as above; `apt install ffmpeg`.
+2. In Authentik create an OAuth2/OpenID provider and an application; redirect URI `https://<server>/auth/oauth/<provider name>/callback` (see [oauth.md](oauth.md)). Add it under `oauth.providers` in config.yaml; password sign-in stays available next to it.
+3. Turn recording on (`recording.enabled: true`), and transcription through the platform: `VOCALA_STT_BACKEND=platform`, `VOCALA_STT_URL=https://api.<platform>`, `VOCALA_STT_KEY=<service key with meeting transcription on>` in a root-only environment file (`EnvironmentFile=` in a systemd drop-in).
+4. Sign in first: the first user is the admin. Make other admins under **Admin**; set who records where under **Admin → Recording** (by default: admins in public channels, anyone in the rest).
+5. People leaving the company: deactivate them under **Admin** — their sessions, API tokens and open calls end at once.
+6. Agents of the platform: each person creates an API token under Settings → API tokens and connects `https://<server>/mcp` in the platform as a remote MCP server.
+
 ### Local Development
 
 ```bash
@@ -267,6 +280,19 @@ sudo dpkg -i vocala_НОВАЯ_ВЕРСИЯ_amd64.deb
 ```
 
 Конфиг `/etc/vocala/config.yaml` сохраняется при обновлении.
+
+**Обновление до 0.9 с включённой записью:** сначала резервная копия `/var/lib/vocala`; `apt install ffmpeg`, если пакетный менеджер не поставил его сам (сведение дорожек); убрать `recording.retention_days` из config.yaml (теперь это срок хранения расшифровок); затем открыть **Admin → Recording**: первая уборка ждёт подтверждения и показывает, что будет удалено.
+
+### Корпоративная установка (Authentik)
+
+Одна Vocala на компанию, вход корпоративной учётной записью:
+
+1. Пакет (0.9+) и nginx, как выше; `apt install ffmpeg`.
+2. В Authentik — провайдер OAuth2/OpenID и приложение; redirect URI `https://<сервер>/auth/oauth/<имя провайдера>/callback` (см. [oauth.md](oauth.md)). Провайдер — в `oauth.providers` config.yaml; вход по паролю остаётся рядом.
+3. Включить запись (`recording.enabled: true`) и распознавание через платформу: `VOCALA_STT_BACKEND=platform`, `VOCALA_STT_URL=https://api.<платформа>`, `VOCALA_STT_KEY=<служебный ключ с распознаванием совещаний>` — в файле окружения только для root (`EnvironmentFile=` в drop-in systemd).
+4. Войти первым: первый пользователь — админ. Остальных админов назначить в **Admin**; кто где записывает — в **Admin → Recording** (по умолчанию: в публичных каналах админы, в остальных — любой).
+5. Уход сотрудника — отключить его в **Admin**: сессии, API-токены и открытые звонки обрываются сразу.
+6. Агенты платформы: каждый создаёт API-токен в Settings → API tokens и подключает `https://<сервер>/mcp` в платформе как удалённый MCP-сервер.
 
 ### Схема сети
 

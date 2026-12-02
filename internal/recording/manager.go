@@ -10,11 +10,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/foxzi/vocala/internal/logger"
+	"github.com/foxzi/vocala/internal/settings"
 	"github.com/foxzi/vocala/internal/storage"
 	"github.com/pion/rtp"
 )
@@ -41,6 +43,7 @@ var (
 	ErrTooSoon          = errors.New("recording: started too recently")
 	ErrNotFound         = errors.New("recording: not found")
 	ErrClosing          = errors.New("recording: server is shutting down")
+	ErrActive           = errors.New("recording: still being recorded")
 )
 
 // Config tunes the Manager.
@@ -54,6 +57,9 @@ type Config struct {
 	// Zero values mean 5 attempts starting at 10 s (about 2.5 minutes).
 	UploadAttempts int
 	UploadBackoff  time.Duration
+	// Policy returns the admin's current settings (ADR-0002); nil: the
+	// defaults.
+	Policy func() settings.Policy
 }
 
 // storageTimeout bounds one storage call (upload of one segment, a delete,
@@ -87,6 +93,14 @@ type Manager struct {
 	// WebSocket audio stream needs a new stream (with a header) to be
 	// recorded again.
 	onStreamBroken func(channelID, userID int64)
+	// channelInfo names a channel and its kind for the snapshot a
+	// recording keeps (temporary channels are removed).
+	channelInfo func(channelID int64) (name, kind string)
+	// transcribing: a transcript is expected for every recording, so
+	// tracks wait for it before they are removed.
+	transcribing atomic.Bool
+	ffmpeg       string // "" — no mixing
+	mixWake      chan struct{}
 
 	mu        sync.RWMutex
 	active    map[int64]*session
@@ -112,11 +126,32 @@ func NewManager(db *sql.DB, blobs storage.Blobs, cfg Config) (*Manager, error) {
 	if err := os.MkdirAll(cfg.TmpDir, 0o750); err != nil {
 		return nil, fmt.Errorf("recording: create %s: %w", cfg.TmpDir, err)
 	}
+	// Copies of tracks a mix left behind when the process died.
+	if leftovers, _ := filepath.Glob(filepath.Join(cfg.TmpDir, "mix-*")); len(leftovers) > 0 {
+		for _, d := range leftovers {
+			os.RemoveAll(d)
+		}
+	}
+	if cfg.Policy == nil {
+		cfg.Policy = settings.Defaults
+	}
 	return &Manager{
 		db: db, blobs: blobs, cfg: cfg,
 		active:    make(map[int64]*session),
 		lastStart: make(map[int64]time.Time),
+		mixWake:   make(chan struct{}, 1),
 	}, nil
+}
+
+// OnChannelInfo registers who names a channel for the recordings' snapshot.
+func (m *Manager) OnChannelInfo(fn func(channelID int64) (name, kind string)) {
+	m.channelInfo = fn
+}
+
+// SetTranscribing tells the Manager that recordings get transcripts, so
+// tracks are kept until theirs is ready.
+func (m *Manager) SetTranscribing(on bool) {
+	m.transcribing.Store(on)
 }
 
 // OnStateChange registers the callback that tells a channel a recording
@@ -216,9 +251,13 @@ func (m *Manager) Start(channelID, userID int64, username string) (State, error)
 	// The insert runs without m.mu: AudioPacket takes it for every packet
 	// of every call, and SQLite may wait seconds for a busy writer.
 	now := time.Now()
+	var chName, chKind string
+	if m.channelInfo != nil {
+		chName, chKind = m.channelInfo(channelID)
+	}
 	res, err := m.db.Exec(
-		`INSERT INTO recordings (channel_id, started_by_id, started_by_name, started_at_ms, status) VALUES (?, ?, ?, ?, ?)`,
-		channelID, userID, username, now.UnixMilli(), StatusRecording,
+		`INSERT INTO recordings (channel_id, started_by_id, started_by_name, started_at_ms, status, channel_name, channel_kind) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		channelID, userID, username, now.UnixMilli(), StatusRecording, chName, chKind,
 	)
 	if err != nil {
 		return State{}, err
@@ -268,6 +307,28 @@ func (m *Manager) Start(channelID, userID int64, username string) (State, error)
 	st := s.state()
 	m.emit(channelID, st)
 	return st, nil
+}
+
+// AddAttendees notes users who are in the channel while it is recorded:
+// they keep access to the recording even if they never spoke (ADR-0002 §6).
+// Guests (negative ids) have no account and are skipped.
+func (m *Manager) AddAttendees(channelID int64, userIDs []int64) {
+	m.mu.RLock()
+	s := m.active[channelID]
+	m.mu.RUnlock()
+	if s == nil {
+		return
+	}
+	now := time.Now().UnixMilli()
+	for _, id := range userIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, err := m.db.Exec(`INSERT OR IGNORE INTO recording_attendees (recording_id, user_id, joined_at_ms) VALUES (?, ?, ?)`,
+			s.id, id, now); err != nil {
+			logger.Error("recording: %d: note attendee %d: %v", s.id, id, err)
+		}
+	}
 }
 
 // Stop ends the channel's recording. Its files are finished in the
@@ -636,12 +697,32 @@ func (m *Manager) complete(s *session) {
 		logger.Info("recording: %d stopped without audio, removed", s.id)
 		return
 	}
+	if min := m.cfg.Policy().MinSpeechSeconds; min > 0 && !s.failed.Load() {
+		var total int64
+		if err := m.db.QueryRow(`SELECT COALESCE(SUM(duration_ms), 0) FROM recording_segments WHERE recording_id = ? AND stored = 1`, s.id).
+			Scan(&total); err == nil && total < int64(min)*1000 {
+			// A start and stop by mistake, or a call where nobody spoke:
+			// it would only clutter the list (ADR-0002 §5).
+			if err := m.delete(s.id); err != nil {
+				logger.Error("recording: delete short %d: %v", s.id, err)
+			}
+			logger.Info("recording: %d stopped with %d ms of audio, shorter than %d s, removed", s.id, total, min)
+			return
+		}
+	}
+	var reasons []string
+	if s.dropped.Load() > 0 {
+		reasons = append(reasons, "dropped_packets")
+	}
+	if s.diskErrs > 0 {
+		reasons = append(reasons, "disk_errors")
+	}
 	status := StatusReady
 	if s.failed.Load() {
 		status = StatusFailed
 	}
-	if _, err := m.db.Exec(`UPDATE recordings SET ended_at_ms = ?, status = ? WHERE id = ?`,
-		time.Now().UnixMilli(), status, s.id); err != nil {
+	if _, err := m.db.Exec(`UPDATE recordings SET ended_at_ms = ?, status = ?, incomplete_reasons = ? WHERE id = ?`,
+		time.Now().UnixMilli(), status, strings.Join(reasons, ","), s.id); err != nil {
 		logger.Error("recording: finish %d: %v", s.id, err)
 	}
 	logger.Info("recording: %d stopped (%s)", s.id, status)

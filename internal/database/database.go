@@ -167,10 +167,99 @@ func migrate() {
 		// My recordings: by who started it, or whose track is in it.
 		`CREATE INDEX IF NOT EXISTS idx_recordings_started_by ON recordings(started_by_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_recording_segments_user ON recording_segments(user_id)`,
+		// ADR-0002: a snapshot of the channel (temporary channels are
+		// removed), the mixed file, audio retention, incomplete recordings.
+		`ALTER TABLE recordings ADD COLUMN channel_name TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE recordings ADD COLUMN channel_kind TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE recordings ADD COLUMN mix_key TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE recordings ADD COLUMN mix_status TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE recordings ADD COLUMN mix_attempts INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE recordings ADD COLUMN mix_retry_at_ms INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE recordings ADD COLUMN audio_deleted_at_ms INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE recordings ADD COLUMN incomplete_reasons TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE recording_segments ADD COLUMN audio_deleted INTEGER NOT NULL DEFAULT 0`,
+		// Everyone who was in the call while it was recorded, silent too.
+		`CREATE TABLE IF NOT EXISTS recording_attendees (
+			recording_id INTEGER NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,
+			user_id INTEGER NOT NULL,
+			joined_at_ms INTEGER NOT NULL,
+			PRIMARY KEY (recording_id, user_id)
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_recording_attendees_user ON recording_attendees(user_id)`,
+		// Lists are newest first with a LIMIT: walking this index stops early.
+		`CREATE INDEX IF NOT EXISTS idx_recordings_started ON recordings(started_at_ms)`,
+		`CREATE INDEX IF NOT EXISTS idx_recording_segments_recording_user ON recording_segments(recording_id, user_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_recordings_mix_queue ON recordings(mix_attempts, id) WHERE mix_status = 'pending'`,
+		// Meetings by link (ADR-0002 §7).
+		`ALTER TABLE channels ADD COLUMN meeting_title TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE channels ADD COLUMN meeting_token TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE channels ADD COLUMN meeting_expires_at INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE channels ADD COLUMN meeting_closed_at INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE channels ADD COLUMN meeting_locked INTEGER NOT NULL DEFAULT 0`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_channels_meeting_token ON channels(meeting_token) WHERE meeting_token != ''`,
+		// Personal API tokens (ADR-0002 §8): only the hash is kept.
+		`CREATE TABLE IF NOT EXISTS api_tokens (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			label TEXT NOT NULL,
+			hash TEXT NOT NULL UNIQUE,
+			created_at_ms INTEGER NOT NULL,
+			expires_at_ms INTEGER NOT NULL,
+			last_used_at_ms INTEGER NOT NULL DEFAULT 0,
+			revoked_at_ms INTEGER NOT NULL DEFAULT 0
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_api_tokens_user ON api_tokens(user_id)`,
+		// Transcript lines are the primary data of search (ADR-0002 §8).
+		`CREATE TABLE IF NOT EXISTS transcript_lines (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			recording_id INTEGER NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,
+			at_ms INTEGER NOT NULL,
+			speaker TEXT NOT NULL,
+			guest INTEGER NOT NULL DEFAULT 0,
+			text TEXT NOT NULL
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_transcript_lines_recording ON transcript_lines(recording_id, at_ms)`,
 	}
 	for _, q := range migrations {
 		DB.Exec(q) // ignore errors if columns already exist
 	}
+	if err := migrateSearch(); err != nil {
+		// Built without the sqlite_fts5 tag: everything works but search.
+		log.Printf("[WARN] database: transcript search disabled: %v", err)
+	}
+}
+
+// SearchAvailable reports whether the full-text index of transcripts exists.
+var SearchAvailable bool
+
+// migrateSearch creates the full-text index of transcript lines. trigram
+// matches substrings without case: Russian words change their endings, so
+// "зеркал" must find "зеркалом" (ADR-0002 §8). The index holds a copy of
+// the text, kept in step by triggers.
+func migrateSearch() error {
+	var existed int
+	DB.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE name = 'transcript_fts'`).Scan(&existed)
+	for _, q := range []string{
+		`CREATE VIRTUAL TABLE IF NOT EXISTS transcript_fts USING fts5(text, content='transcript_lines', content_rowid='id', tokenize='trigram')`,
+		`CREATE TRIGGER IF NOT EXISTS transcript_lines_ai AFTER INSERT ON transcript_lines BEGIN
+			INSERT INTO transcript_fts(rowid, text) VALUES (new.id, new.text);
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS transcript_lines_ad AFTER DELETE ON transcript_lines BEGIN
+			INSERT INTO transcript_fts(transcript_fts, rowid, text) VALUES ('delete', old.id, old.text);
+		END`,
+	} {
+		if _, err := DB.Exec(q); err != nil {
+			return err
+		}
+	}
+	if existed == 0 {
+		// Lines stored by a build without full-text search are indexed now.
+		if _, err := DB.Exec(`INSERT INTO transcript_fts(transcript_fts) VALUES ('rebuild')`); err != nil {
+			return err
+		}
+	}
+	SearchAvailable = true
+	return nil
 }
 
 // SaveChatMessage stores a chat message in the database.

@@ -28,4 +28,4 @@ auth:
 recording:
   enabled: false
   max_hours: 4
-  retention_days: 30
+  # Who records and how long recordings are kept: Admin → Recording.

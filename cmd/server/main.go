@@ -57,7 +57,8 @@ var funcMap = template.FuncMap{
 
 func loadTemplates() map[string]*template.Template {
 	layoutFile := filepath.Join("web", "templates", "layout.html")
-	pages := []string{"login.html", "register.html", "app.html", "admin.html", "guest.html", "guest-app.html"}
+	pages := []string{"login.html", "register.html", "app.html", "admin.html", "guest.html", "guest-app.html",
+		"meeting.html", "admin_recording.html", "account_tokens.html"}
 	t := make(map[string]*template.Template, len(pages))
 	for _, page := range pages {
 		t[page] = template.Must(
@@ -567,6 +568,8 @@ func main() {
 	logger.SetLevel(logger.ParseLevel(cfg.Server.LogLevel))
 
 	database.Init(cfg.Database.Path)
+	openPolicy()
+	signaling.SetPolicy(policyStore.Get)
 	setupRecording()
 
 	// Set NAT IP for WebRTC ICE candidates (required in Docker)
@@ -640,6 +643,7 @@ func main() {
 
 	go func() {
 		for {
+			signaling.EndExpiredMeetings()
 			if n, err := channel.CleanupEphemeralOlderThan(time.Hour); err != nil {
 				logger.Error("ephemeral cleanup error: %v", err)
 			} else if n > 0 {
@@ -680,6 +684,21 @@ func main() {
 	mux.HandleFunc("/api/recordings/audio", requireAuth(handleRecordingAudio))
 	mux.HandleFunc("/api/recordings/transcript", requireAuth(handleRecordingTranscript))
 	mux.HandleFunc("/api/recordings/transcribe", requireAuth(csrfProtect(handleRecordingTranscribe)))
+	mux.HandleFunc("/api/recordings/delete", requireAuth(csrfProtect(handleRecordingDelete)))
+	mux.HandleFunc("/api/meetings", requireAuth(csrfProtect(handleMeetingCreate)))
+	mux.HandleFunc("/api/meetings/info", requireAuth(handleMeetingInfo))
+	mux.HandleFunc("/api/meetings/manage", requireAuth(csrfProtect(handleMeetingManage)))
+	mux.HandleFunc("/m/", handleMeetingLink)
+	mux.HandleFunc("/account/tokens", requireAuth(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			csrfProtect(handleAccountTokensPost)(w, r)
+			return
+		}
+		handleAccountTokens(w, r)
+	}))
+	// The platform's agent: personal tokens, no session and no CSRF.
+	mux.HandleFunc("/api/v1/", requireAPIToken(handleAPIv1))
+	mux.HandleFunc("/mcp", requireAPIToken(handleMCP))
 	mux.HandleFunc("/account/password", requireAuth(csrfProtect(handleChangePassword)))
 
 	// Guest routes
@@ -689,6 +708,13 @@ func main() {
 
 	// Admin routes
 	mux.HandleFunc("/admin", requireAdmin(handleAdmin))
+	mux.HandleFunc("/admin/recording", requireAdmin(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			csrfProtect(handleAdminRecordingSave)(w, r)
+			return
+		}
+		handleAdminRecording(w, r)
+	}))
 	mux.HandleFunc("/admin/users/create", requireAdmin(csrfProtect(handleAdminCreateUser)))
 	mux.HandleFunc("/admin/users/activate", requireAdmin(csrfProtect(handleAdminActivate)))
 	mux.HandleFunc("/admin/users/deactivate", requireAdmin(csrfProtect(handleAdminDeactivate)))
@@ -974,15 +1000,17 @@ func handleApp(w http.ResponseWriter, r *http.Request) {
 	iceServers := buildICEServers()
 
 	data := map[string]any{
-		"User":                   user,
-		"Channels":               channels,
-		"CacheBust":              cacheBust,
-		"CSRFToken":              csrfToken,
-		"ICEServers":             iceServers,
-		"AutoJoinChannel":        autoJoinChannel,
-		"RecordingEnabled":       recorder != nil,
-		"RecordingRetentionDays": cfg.Recording.RetentionDays,
-		"TranscriptionEnabled":   transcriber != nil,
+		"User":                 user,
+		"Channels":             channels,
+		"CacheBust":            cacheBust,
+		"CSRFToken":            csrfToken,
+		"ICEServers":           iceServers,
+		"AutoJoinChannel":      autoJoinChannel,
+		"RecordingEnabled":     recorder != nil,
+		"AudioRetentionDays":   policyStore.Get().AudioRetentionDays,
+		"TranscriptionEnabled": transcriber != nil,
+		"MeetingsEnabled":      policyStore.Get().MeetingsEnabled,
+		"AutoJoinMeeting":      autoJoinMeeting(autoJoinChannel, user),
 	}
 	templates["app.html"].ExecuteTemplate(w, "layout.html", data)
 }
@@ -1211,7 +1239,11 @@ func handleAdminActivate(w http.ResponseWriter, r *http.Request) {
 
 func handleAdminDeactivate(w http.ResponseWriter, r *http.Request) {
 	adminUserAction(w, r, func(id int64) error {
-		return auth.SetUserActive(id, false)
+		if err := auth.SetUserActive(id, false); err != nil {
+			return err
+		}
+		signaling.DisconnectUser(id)
+		return nil
 	}, "User+deactivated")
 }
 
@@ -1586,6 +1618,10 @@ func handleGuest(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Channel not found", http.StatusNotFound)
 		return
 	}
+	if ch.IsMeeting() { // only the meeting's own link, with its controls
+		http.Error(w, "Invalid or expired guest link", http.StatusBadRequest)
+		return
+	}
 
 	if r.Method == http.MethodGet {
 		csrfToken := setCSRFCookie(w, r)
@@ -1612,14 +1648,14 @@ func handleGuest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	guestName := strings.TrimSpace(r.FormValue("guest_name"))
-	if guestName == "" || len(guestName) > 30 {
+	if !validGuestName(guestName) {
 		csrfToken := setCSRFCookie(w, r)
 		templates["guest.html"].ExecuteTemplate(w, "layout.html", map[string]any{
 			"Token":       token,
 			"ChannelName": ch.Name,
 			"ChannelID":   ch.ID,
 			"CSRFToken":   csrfToken,
-			"Error":       "Name must be 1-30 characters",
+			"Error":       "Name must be 1-30 characters, on one line, without a colon",
 		})
 		return
 	}
@@ -1680,15 +1716,15 @@ func handleGuestApp(w http.ResponseWriter, r *http.Request) {
 	iceServers := buildICEServers()
 
 	templates["guest-app.html"].ExecuteTemplate(w, "layout.html", map[string]any{
-		"GuestName":              gs.GuestName,
-		"GuestToken":             guestToken,
-		"ChannelID":              ch.ID,
-		"ChannelName":            ch.Name,
-		"ICEServers":             iceServers,
-		"RecordingEnabled":       recorder != nil,
-		"RecordingRetentionDays": cfg.Recording.RetentionDays,
-		"TranscriptionEnabled":   transcriber != nil,
-		"CacheBust":              cacheBust,
+		"GuestName":            gs.GuestName,
+		"GuestToken":           guestToken,
+		"ChannelID":            ch.ID,
+		"ChannelName":          ch.DisplayName(),
+		"ICEServers":           iceServers,
+		"RecordingEnabled":     recorder != nil,
+		"AudioRetentionDays":   policyStore.Get().AudioRetentionDays,
+		"TranscriptionEnabled": transcriber != nil,
+		"CacheBust":            cacheBust,
 	})
 }
 
@@ -1714,6 +1750,13 @@ func handleCreateGuestInvite(w http.ResponseWriter, r *http.Request) {
 	// Verify user has access to this channel
 	if !channel.CanJoin(chID, user.ID, user.IsAdmin) {
 		http.Error(w, "forbidden", http.StatusForbidden)
+		return
+	}
+	// A meeting has its own link, with the organizer's controls; a plain
+	// guest link would bypass them (closed to newcomers, a new link, guests
+	// turned off).
+	if ch, err := channel.GetByID(chID); err == nil && ch.IsMeeting() {
+		http.Error(w, "use the meeting's link", http.StatusBadRequest)
 		return
 	}
 
