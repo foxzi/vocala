@@ -1,4 +1,4 @@
-VERSION ?= 0.8.1
+VERSION ?= 0.9.0
 LDFLAGS = -ldflags "-X main.version=$(VERSION)"
 # Full-text search of transcripts (SQLite FTS5, ADR-0002 §8).
 TAGS = -tags sqlite_fts5
