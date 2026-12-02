@@ -134,6 +134,7 @@ func renderAdminRecording(w http.ResponseWriter, r *http.Request, preview *pendi
 		"Armed":           p.RetentionArmed,
 		"Transcription":   transcriber != nil,
 		"SearchAvailable": database.SearchAvailable,
+		"BaseURL":         publicBaseURL(r),
 		"MaxHours":        cfg.Recording.MaxHours,
 	}
 	if recorder != nil {
@@ -309,10 +310,6 @@ func renderTokens(w http.ResponseWriter, r *http.Request, secret, errMsg string)
 		logger.Error("list api tokens: %v", err)
 	}
 	p := policyStore.Get()
-	scheme := "https"
-	if r.TLS == nil && r.Header.Get("X-Forwarded-Proto") != "https" {
-		scheme = "http"
-	}
 	templates["account_tokens.html"].ExecuteTemplate(w, "layout.html", map[string]any{
 		"CSRFToken": setCSRFCookie(w, r),
 		"Tokens":    tokens,
@@ -320,7 +317,8 @@ func renderTokens(w http.ResponseWriter, r *http.Request, secret, errMsg string)
 		"Error":     errMsg,
 		"Enabled":   p.APIEnabled && recorder != nil,
 		"MaxDays":   p.APITokenMaxDays,
-		"MCPURL":    scheme + "://" + r.Host + "/mcp",
+		"BaseURL":   publicBaseURL(r),
+		"MCPURL":    publicBaseURL(r) + "/mcp",
 		"Now":       time.Now(),
 	})
 }
@@ -366,4 +364,14 @@ func handleAccountTokensPost(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "unknown action", http.StatusBadRequest)
 	}
+}
+
+// publicBaseURL is this server's address as people reach it: what the
+// platform's admin enters as the Vocala address when installing the app.
+func publicBaseURL(r *http.Request) string {
+	scheme := "https"
+	if r.TLS == nil && r.Header.Get("X-Forwarded-Proto") != "https" {
+		scheme = "http"
+	}
+	return scheme + "://" + r.Host
 }

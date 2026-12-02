@@ -26,7 +26,9 @@
         {{if .Enabled}}
         <div class="mb-6 bg-vc-sidebar rounded-xl border border-vc-border p-5 text-sm space-y-2">
             <div class="font-semibold">Connect in the platform</div>
-            <p class="text-vc-muted">Tools → Connect MCP → Remote server by address. Address: <code class="text-vc-text">{{.MCPURL}}</code>, header <code class="text-vc-text">Authorization</code>, prefix <code class="text-vc-text">Bearer </code>, and your token. The agent sees only the recordings you can see here; it cannot change anything.</p>
+            <p class="text-vc-muted">Create a token below and copy it. In the platform, open Tools («Инструменты»), find the <b class="text-vc-text">Vocala</b> card, press «Добавить доступ» and paste the token. The agent sees only the recordings you can see here; it cannot change anything.</p>
+            <p class="text-vc-muted">No Vocala card in Tools? The platform's administrator installs the Vocala app (Administration → Applications) with the address <code class="text-vc-text">{{.BaseURL}}</code>.</p>
+            <p class="text-xs text-vc-muted">Other MCP clients: <code class="text-vc-text">{{.MCPURL}}</code> with the header <code class="text-vc-text">Authorization: Bearer &lt;token&gt;</code>.</p>
         </div>
 
         <form method="POST" action="/account/tokens" class="mb-6 bg-vc-sidebar rounded-xl border border-vc-border p-5 flex flex-wrap items-end gap-3">
