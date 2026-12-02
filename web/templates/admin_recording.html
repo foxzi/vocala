@@ -87,7 +87,7 @@
 
             <div class="bg-vc-sidebar rounded-xl border border-vc-border overflow-hidden">
                 <div class="px-5 py-3 border-b border-vc-border"><h2 class="font-semibold">API for the platform's agent</h2>
-                    <p class="text-xs text-vc-muted">People create personal tokens under Settings → API tokens; a token reads only what its owner sees, never with admin rights.{{if not .SearchAvailable}} Search is unavailable: this build has no full-text index.{{end}}</p></div>
+                    <p class="text-xs text-vc-muted">People create personal tokens under Settings → API tokens; a token reads only what its owner sees, never with admin rights. In the platform, install the Vocala app (Administration → Applications) with the address <code class="text-vc-text">{{.BaseURL}}</code>.{{if not .SearchAvailable}} Search is unavailable: this build has no full-text index.{{end}}</p></div>
                 <div class="divide-y divide-vc-border">{{template "setting-rows" .API}}</div>
             </div>
 

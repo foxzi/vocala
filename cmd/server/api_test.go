@@ -210,3 +210,16 @@ func TestMeetingLinkGuest(t *testing.T) {
 		t.Errorf("a name with a line break: %d", w.Code)
 	}
 }
+
+// The address shown for the platform's admin is how people reach the
+// server: https behind the reverse proxy, without /mcp.
+func TestPublicBaseURL(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "http://ch.example.com/account/tokens", nil)
+	if got := publicBaseURL(r); got != "http://ch.example.com" {
+		t.Errorf("plain: %q", got)
+	}
+	r.Header.Set("X-Forwarded-Proto", "https")
+	if got := publicBaseURL(r); got != "https://ch.example.com" {
+		t.Errorf("behind the proxy: %q", got)
+	}
+}
