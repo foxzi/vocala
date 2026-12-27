@@ -1542,6 +1542,7 @@ async function startWebRTC() {
             updateMuteUI();
         }
     }
+    startMediaWatchdog();
 }
 
 function updateMuteUI() {
@@ -2947,7 +2948,89 @@ function rebuildWebRTC(rejoin) {
     });
 }
 
+// Media watchdog: a call that looks connected but moves no audio, or none
+// of our camera video, is rebuilt so nobody has to reload the page. Mute and
+// push-to-talk only zero a GainNode, so a muted mic still sends packets; the
+// mute checks just keep a sender that goes quiet (DTX) from tripping it.
+const MEDIA_STALL_MS = 8000;
+const MEDIA_REBUILD_GAP_MS = 20000;
+let mediaWatchdogInterval = null;
+let mediaWatchdogLastRebuild = 0;
+
+function startMediaWatchdog() {
+    stopMediaWatchdog();
+    const pc = peerConnection;
+    if (!pc) return;
+    let last = {}; // counter name -> { bytes, at } of its last increase
+    mediaWatchdogInterval = setInterval(async () => {
+        if (pc !== peerConnection || pc.connectionState !== 'connected' || rebuildingWebRTC) {
+            last = {};
+            return;
+        }
+        let counters;
+        try {
+            counters = await mediaCounters(pc);
+        } catch (_) {
+            return;
+        }
+        if (pc !== peerConnection) return;
+        const now = Date.now();
+        for (const [name, bytes] of Object.entries(counters)) {
+            const prev = last[name];
+            if (bytes === null) {
+                delete last[name];
+            } else if (!prev || bytes > prev.bytes) {
+                last[name] = { bytes, at: now };
+            } else if (now - prev.at >= MEDIA_STALL_MS && now - mediaWatchdogLastRebuild >= MEDIA_REBUILD_GAP_MS) {
+                mediaWatchdogLastRebuild = now;
+                console.warn('[vocala-diag] media watchdog: ' + name + ' stalled for ' +
+                    Math.round((now - prev.at) / 1000) + 's — rebuilding PeerConnection');
+                rebuildWebRTC(false);
+                return;
+            }
+        }
+    }, 2000);
+}
+
+function stopMediaWatchdog() {
+    clearInterval(mediaWatchdogInterval);
+    mediaWatchdogInterval = null;
+}
+
+// mediaCounters sums RTP bytes per watched direction; null means the check
+// does not apply right now (nobody to hear, mic muted, camera off).
+async function mediaCounters(pc) {
+    const transceivers = pc.getTransceivers();
+    const active = (t, kind, dir) => t.currentDirection && t.currentDirection.includes(dir) &&
+        (dir === 'recv' ? t.receiver.track : t.sender.track)?.kind === kind;
+    // Inbound audio is expected while someone else is unmuted and the SFU
+    // forwards us at least one audio track.
+    const selfName = document.getElementById('self-avatar')?.dataset?.username || window.VOCALA_GUEST_NAME;
+    const callUsers = channelUsersData[activeCallChannelID || currentChannelID] || [];
+    const unmutedRemote = callUsers.some(u => !u.Muted && u.Username !== selfName);
+    const hearing = unmutedRemote && transceivers.some(t => active(t, 'audio', 'recv'));
+    const speaking = !isMuted && !pushToTalk && transceivers.some(t =>
+        active(t, 'audio', 'send') && t.sender.track.readyState === 'live');
+    const filming = isCameraOn && cameraSender?.track?.readyState === 'live';
+
+    // A missing stat counts as "does not apply", never as a stall.
+    const sum = (stats, type, kind, field) => {
+        let total = null;
+        stats.forEach(r => {
+            if (r.type === type && r.kind === kind) total = (total || 0) + (r[field] || 0);
+        });
+        return total;
+    };
+    const stats = await pc.getStats();
+    return {
+        'inbound audio': hearing ? sum(stats, 'inbound-rtp', 'audio', 'bytesReceived') : null,
+        'outbound audio': speaking ? sum(stats, 'outbound-rtp', 'audio', 'bytesSent') : null,
+        'outbound camera': filming ? sum(await cameraSender.getStats(), 'outbound-rtp', 'video', 'bytesSent') : null,
+    };
+}
+
 function cleanupWebRTC() {
+    stopMediaWatchdog();
     stopWSMedia();
     resetRecordingState();
     activeCallChannelID = null;
