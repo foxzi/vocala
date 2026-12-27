@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/foxzi/vocala/internal/logger"
+	"net"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -71,8 +72,70 @@ type Client struct {
 	SendMedia      chan []byte // binary media frames
 	wsMedia        atomic.Bool // this client sends audio over WS instead of WebRTC (mobile fallback)
 	IsGuest        bool
-	GuestChannelID int64  // if guest, restrict to this channel only
-	guestToken     string // the guest's session, ended when kicked out of a meeting
+	GuestChannelID int64                       // if guest, restrict to this channel only
+	guestToken     string                      // the guest's session, ended when kicked out of a meeting
+	closeReason    atomic.Pointer[closeReason] // why the server closed Conn, logged when readPump exits
+	lastDropLog    atomic.Int64                // unix nanos of the last "dropped" log line
+}
+
+type closeReason struct {
+	text string
+	warn bool
+}
+
+// dropLogInterval rate-limits the "messages dropped" warnings per client.
+const dropLogInterval = 10 * time.Second
+
+// closeWith records why the server drops this connection and closes it.
+// Only the first reason is kept: it is the cause, the rest are echoes.
+func (c *Client) closeWith(text string, warn bool) {
+	c.closeReason.CompareAndSwap(nil, &closeReason{text: text, warn: warn})
+	c.Conn.Close()
+}
+
+// logDrop logs a dropped message at most once per dropLogInterval.
+func (c *Client) logDrop(format string, args ...any) {
+	now := time.Now().UnixNano()
+	last := c.lastDropLog.Load()
+	if now-last < int64(dropLogInterval) || !c.lastDropLog.CompareAndSwap(last, now) {
+		return
+	}
+	logger.Warn(format, args...)
+}
+
+// queue puts msg on the Send queue, dropping it if the client is too slow.
+func (c *Client) queue(msg []byte) {
+	select {
+	case c.Send <- msg:
+	default:
+		c.logDrop("signaling: send queue full for user %d (%s), dropping messages", c.UserID, c.Username)
+	}
+}
+
+// logDisconnect explains why readPump ended: a reason set by the server,
+// a close frame from the browser, or a dead connection.
+func (c *Client) logDisconnect(err error) {
+	log := logger.Warn
+	var why string
+	var closeErr *websocket.CloseError
+	var netErr net.Error
+	switch r := c.closeReason.Load(); {
+	case r != nil:
+		why = r.text
+		if !r.warn {
+			log = logger.Info
+		}
+	case errors.As(err, &closeErr):
+		why = fmt.Sprintf("websocket closed: code=%d text=%q", closeErr.Code, closeErr.Text)
+		if closeErr.Code == websocket.CloseNormalClosure || closeErr.Code == websocket.CloseGoingAway {
+			log = logger.Info
+		}
+	case errors.As(err, &netErr) && netErr.Timeout():
+		why = fmt.Sprintf("no pong within %s", pongWait)
+	default:
+		why = fmt.Sprintf("read error: %v", err)
+	}
+	log("signaling: user %d (%s) disconnected: %s", c.UserID, c.Username, why)
 }
 
 type Hub struct {
@@ -187,7 +250,7 @@ func (h *Hub) Register(client *Client) bool {
 			websocket.FormatCloseMessage(sessionReplacedCloseCode, "session opened in another window"),
 			time.Now().Add(writeWait),
 		)
-		_ = old.Conn.Close()
+		old.closeWith(fmt.Sprintf("replaced by a new session (%d)", sessionReplacedCloseCode), false)
 	}
 	return true
 }
@@ -211,11 +274,7 @@ func (h *Hub) Broadcast(msg []byte) {
 	defer h.mu.RUnlock()
 
 	for _, client := range h.clients {
-		select {
-		case client.Send <- msg:
-		default:
-			// drop message if client is too slow
-		}
+		client.queue(msg)
 	}
 }
 
@@ -232,10 +291,7 @@ func (h *Hub) BroadcastVisible(msg []byte, guestMsg func(guestChannelID int64) [
 				continue
 			}
 		}
-		select {
-		case client.Send <- m:
-		default:
-		}
+		client.queue(m)
 	}
 }
 
@@ -246,10 +302,7 @@ func (h *Hub) BroadcastToChannel(channelID int64, msg []byte) {
 
 	for _, u := range users {
 		if client, ok := h.clients[u.ID]; ok {
-			select {
-			case client.Send <- msg:
-			default:
-			}
+			client.queue(msg)
 		}
 	}
 }
@@ -269,10 +322,7 @@ func (h *Hub) BroadcastToChannelExcept(channelID int64, excludeUserID int64, msg
 			continue
 		}
 		if client, ok := h.clients[u.ID]; ok {
-			select {
-			case client.Send <- msg:
-			default:
-			}
+			client.queue(msg)
 		}
 	}
 }
@@ -309,10 +359,7 @@ func (h *Hub) BroadcastChatToChannel(channelID int64, msg []byte) {
 		}
 		seen[uid] = struct{}{}
 		if client, ok := h.clients[uid]; ok {
-			select {
-			case client.Send <- msg:
-			default:
-			}
+			client.queue(msg)
 		}
 	}
 	for _, u := range users {
@@ -328,10 +375,7 @@ func (h *Hub) SendTo(userID int64, msg []byte) {
 	defer h.mu.RUnlock()
 
 	if client, ok := h.clients[userID]; ok {
-		select {
-		case client.Send <- msg:
-		default:
-		}
+		client.queue(msg)
 	}
 }
 
@@ -349,8 +393,7 @@ func (h *Hub) SendToPriority(userID int64, msg []byte) {
 	select {
 	case client.SendPriority <- msg:
 	default:
-		logger.Warn("signaling: priority buffer full for user %d, closing connection", userID)
-		client.Conn.Close()
+		client.closeWith("priority queue full", true)
 	}
 }
 
@@ -456,8 +499,16 @@ func HandleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 func (c *Client) writePump() {
 	pingTicker := time.NewTicker(pingPeriod)
+	var err error
 	defer func() {
 		pingTicker.Stop()
+		var netErr net.Error
+		switch {
+		case errors.As(err, &netErr) && netErr.Timeout():
+			c.closeWith(fmt.Sprintf("write timeout (%s)", writeWait), true)
+		case err != nil:
+			c.closeWith(fmt.Sprintf("write error: %v", err), true)
+		}
 		c.Conn.Close()
 	}()
 	for {
@@ -468,7 +519,7 @@ func (c *Client) writePump() {
 				c.Conn.WriteMessage(websocket.CloseMessage, []byte{})
 				return
 			}
-			if err := c.Conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+			if err = c.Conn.WriteMessage(websocket.TextMessage, msg); err != nil {
 				return
 			}
 		case msg, ok := <-c.SendPriority:
@@ -476,7 +527,7 @@ func (c *Client) writePump() {
 			if !ok {
 				return
 			}
-			if err := c.Conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+			if err = c.Conn.WriteMessage(websocket.TextMessage, msg); err != nil {
 				return
 			}
 		case media, ok := <-c.SendMedia:
@@ -484,12 +535,12 @@ func (c *Client) writePump() {
 			if !ok {
 				return
 			}
-			if err := c.Conn.WriteMessage(websocket.BinaryMessage, media); err != nil {
+			if err = c.Conn.WriteMessage(websocket.BinaryMessage, media); err != nil {
 				return
 			}
 		case <-pingTicker.C:
 			c.Conn.SetWriteDeadline(time.Now().Add(writeWait))
-			if err := c.Conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+			if err = c.Conn.WriteMessage(websocket.PingMessage, nil); err != nil {
 				return
 			}
 		}
@@ -525,6 +576,7 @@ func (c *Client) readPump() {
 	for {
 		msgType, raw, err := c.Conn.ReadMessage()
 		if err != nil {
+			c.logDisconnect(err)
 			return
 		}
 
@@ -536,7 +588,8 @@ func (c *Client) readPump() {
 				msgType == websocket.TextMessage && bytes.Contains(raw, []byte(`"ws_media_stream"`)) {
 				mediaChunkLost(c)
 			}
-			continue // drop message silently
+			c.logDrop("signaling: user %d (%s) over the message rate limit, dropping messages", c.UserID, c.Username)
+			continue
 		}
 
 		if msgType == websocket.BinaryMessage {
@@ -1443,10 +1496,7 @@ func handleMessage(c *Client, msg Message) {
 				continue
 			}
 			if client, ok := GlobalHub.clients[u.ID]; ok {
-				select {
-				case client.Send <- broadcastMsg:
-				default:
-				}
+				client.queue(broadcastMsg)
 			}
 		}
 		GlobalHub.mu.RUnlock()
@@ -1546,7 +1596,7 @@ func DisconnectUser(userID int64) {
 	c := GlobalHub.clients[userID]
 	GlobalHub.mu.RUnlock()
 	if c != nil {
-		c.Conn.Close()
+		c.closeWith("disconnected by server", false)
 	}
 }
 
@@ -1567,7 +1617,7 @@ func KickFromMeeting(channelID, userID int64) {
 		GlobalHub.mu.RUnlock()
 		KickFromChannel(channelID, userID)
 		if c != nil {
-			c.Conn.Close()
+			c.closeWith("kicked from meeting", false)
 		}
 		return
 	}
@@ -1619,7 +1669,7 @@ func EndMeetingCall(channelID int64) {
 		GlobalHub.mu.RUnlock()
 		KickFromChannel(channelID, u.ID)
 		if c != nil && c.IsGuest {
-			c.Conn.Close()
+			c.closeWith("meeting ended", false)
 		}
 	}
 }
