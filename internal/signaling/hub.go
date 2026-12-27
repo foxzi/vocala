@@ -548,12 +548,17 @@ func (c *Client) writePump() {
 }
 
 func (c *Client) readPump() {
+	var readErr error
 	defer func() {
 		isCurrent := GlobalHub.Unregister(c)
 		c.Conn.Close()
 		// A replacement connection has already taken ownership and performed
 		// cleanup. The displaced read pump must not remove the new session.
 		if !isCurrent {
+			return
+		}
+		if chID := channel.GetUserChannel(c.UserID); chID > 0 && c.unexpectedDrop(readErr) {
+			holdAfterDrop(c, chID)
 			return
 		}
 		chID := channel.Leave(c.UserID)
@@ -577,6 +582,7 @@ func (c *Client) readPump() {
 		msgType, raw, err := c.Conn.ReadMessage()
 		if err != nil {
 			c.logDisconnect(err)
+			readErr = err
 			return
 		}
 
@@ -604,6 +610,60 @@ func (c *Client) readPump() {
 
 		handleMessage(c, msg)
 	}
+}
+
+// reconnectGrace is how long a user whose connection dropped keeps their
+// place in a call. Phone browsers lose the WebSocket when minimized or
+// locked; coming back within it hides the drop from everyone else.
+const reconnectGrace = 30 * time.Second
+
+var (
+	droppedMu sync.Mutex
+	dropped   = map[int64]*Client{} // userID -> connection that dropped in a call
+)
+
+// unexpectedDrop tells a lost connection (network, a frozen phone browser)
+// from a close the user or the server meant.
+func (c *Client) unexpectedDrop(err error) bool {
+	if r := c.closeReason.Load(); r != nil {
+		return r.warn
+	}
+	return !websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway)
+}
+
+// holdAfterDrop keeps a dropped user in their call for reconnectGrace. Their
+// media ends now: the client builds a new PeerConnection when it returns.
+func holdAfterDrop(c *Client, chID int64) {
+	cleanupWebRTC(chID, c.UserID)
+	clearPreviewIfSharer(chID, c.UserID)
+	droppedMu.Lock()
+	dropped[c.UserID] = c
+	droppedMu.Unlock()
+	time.AfterFunc(reconnectGrace, func() { leaveAfterDrop(c) })
+}
+
+// leaveAfterDrop ends the call of a user who did not come back in time.
+// A newer connection that took the call over, or dropped in turn, owns it.
+func leaveAfterDrop(c *Client) {
+	droppedMu.Lock()
+	if dropped[c.UserID] != c {
+		droppedMu.Unlock()
+		return
+	}
+	delete(dropped, c.UserID)
+	chID := channel.Leave(c.UserID)
+	droppedMu.Unlock()
+	if chID > 0 {
+		channelUsersChanged(chID)
+		broadcastPresence()
+	}
+}
+
+// resumeAfterDrop hands a dropped user's call over to their new connection.
+func resumeAfterDrop(userID int64) {
+	droppedMu.Lock()
+	delete(dropped, userID)
+	droppedMu.Unlock()
 }
 
 // handleBinaryMedia relays binary audio/video frames to other clients in the same channel.
@@ -708,18 +768,21 @@ func handleMessage(c *Client, msg Message) {
 		removeChatWatcher(p.ChannelID, c.UserID)
 		channel.MarkChannelRead(c.UserID, p.ChannelID)
 
+		resumeAfterDrop(c.UserID)
 		oldCh := channel.GetUserChannel(c.UserID)
 		if oldCh > 0 {
 			cleanupWebRTC(oldCh, c.UserID)
 			clearPreviewIfSharer(oldCh, c.UserID)
 		}
-		channel.Join(p.ChannelID, c.UserID, c.Username)
+		// Rejoining the same call (a reconnect) keeps the membership as is:
+		// the others see no leave and join.
+		if oldCh != p.ChannelID {
+			channel.Join(p.ChannelID, c.UserID, c.Username)
+		}
 
-		if oldCh > 0 {
+		if oldCh > 0 && oldCh != p.ChannelID {
 			channelUsersChanged(oldCh)
-			if oldCh != p.ChannelID {
-				leftCall(oldCh)
-			}
+			leftCall(oldCh)
 		}
 		broadcastChannelUpdate(p.ChannelID)
 		broadcastPresence()
