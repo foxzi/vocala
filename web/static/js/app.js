@@ -3543,27 +3543,17 @@ function releaseWakeLock() {
     if (lock && lock.release) lock.release().catch(() => {});
 }
 
-// A hidden phone page stops sending camera frames and the others would watch
-// a frozen one, so the camera is turned off (camera_off hides the tile) and
-// back on when the page is visible again, if we are still in the call.
-// Desktop browsers keep the camera running in a background tab.
-const stopCameraWhenHidden = /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
 let cameraWasOnBeforeHidden = false;
 document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
-        if (stopCameraWhenHidden && isCameraOn && cameraStream) {
-            cameraWasOnBeforeHidden = true;
-            stopCamera();
-        }
+        cameraWasOnBeforeHidden = !!isCameraOn;
     } else {
         reconnectIfNeeded();
         requestWakeLock();
         if (cameraWasOnBeforeHidden && !isCameraOn) {
             cameraWasOnBeforeHidden = false;
             setTimeout(() => {
-                if (document.hidden) {
-                    cameraWasOnBeforeHidden = true;
-                } else if (peerConnection && !isCameraOn) {
+                if (peerConnection && !isCameraOn) {
                     startCamera().catch(err => console.warn('camera resume failed:', err));
                 }
             }, 600);
