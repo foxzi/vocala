@@ -2902,10 +2902,17 @@ function captureAndSendPreview() {
 
 // rebuildWebRTC replaces the PeerConnection with a fresh one while staying in
 // the current channel. rejoin re-announces the channel after a WS reconnect.
+// A rejoin requested mid-rebuild runs once the rebuild finishes: the server
+// dropped our peer with the old WS, so skipping it leaves the call dead.
 let rebuildingWebRTC = false;
+let rebuildRejoinPending = false;
 function rebuildWebRTC(rejoin) {
     const chID = currentChannelID;
-    if (!chID || rebuildingWebRTC) return;
+    if (!chID) return;
+    if (rebuildingWebRTC) {
+        if (rejoin) rebuildRejoinPending = true;
+        return;
+    }
     rebuildingWebRTC = true;
     const wasCameraOn = isCameraOn;
     const wasScreenSharing = isScreenSharing;
@@ -2919,7 +2926,13 @@ function rebuildWebRTC(rejoin) {
     startWebRTC().then(() => {
         if (wasCameraOn) startCamera();
         if (wasScreenSharing) showScreenShareResumePrompt();
-    }).finally(() => { rebuildingWebRTC = false; });
+    }).finally(() => {
+        rebuildingWebRTC = false;
+        if (rebuildRejoinPending) {
+            rebuildRejoinPending = false;
+            rebuildWebRTC(true);
+        }
+    });
 }
 
 function cleanupWebRTC() {
