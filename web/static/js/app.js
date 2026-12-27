@@ -2952,17 +2952,32 @@ function rebuildWebRTC(rejoin) {
 // of our camera video, is rebuilt so nobody has to reload the page. Mute and
 // push-to-talk only zero a GainNode, so a muted mic still sends packets; the
 // mute checks just keep a sender that goes quiet (DTX) from tripping it.
+// A hidden page is throttled or frozen and the phone may pause the camera
+// and mic, so counters measured across that are not stalls: the watchdog
+// sleeps while hidden and starts over when visible or after a late tick.
 const MEDIA_STALL_MS = 8000;
 const MEDIA_REBUILD_GAP_MS = 20000;
+const MEDIA_WATCHDOG_TICK_MS = 2000;
 let mediaWatchdogInterval = null;
 let mediaWatchdogLastRebuild = 0;
+let mediaWatchdogStale = false;
+document.addEventListener('visibilitychange', () => { mediaWatchdogStale = true; });
 
 function startMediaWatchdog() {
     stopMediaWatchdog();
     const pc = peerConnection;
     if (!pc) return;
     let last = {}; // counter name -> { bytes, at } of its last increase
+    let lastTick = Date.now();
     mediaWatchdogInterval = setInterval(async () => {
+        const tick = Date.now();
+        const late = tick - lastTick > 3 * MEDIA_WATCHDOG_TICK_MS;
+        lastTick = tick;
+        if (late || mediaWatchdogStale || document.visibilityState === 'hidden') {
+            mediaWatchdogStale = false;
+            last = {};
+            return;
+        }
         if (pc !== peerConnection || pc.connectionState !== 'connected' || rebuildingWebRTC) {
             last = {};
             return;
@@ -2981,6 +2996,9 @@ function startMediaWatchdog() {
                 delete last[name];
             } else if (!prev || bytes > prev.bytes) {
                 last[name] = { bytes, at: now };
+            } else if (bytes < prev.bytes) {
+                // A stream went away and took its bytes out of the sum.
+                last[name] = { bytes, at: now };
             } else if (now - prev.at >= MEDIA_STALL_MS && now - mediaWatchdogLastRebuild >= MEDIA_REBUILD_GAP_MS) {
                 mediaWatchdogLastRebuild = now;
                 console.warn('[vocala-diag] media watchdog: ' + name + ' stalled for ' +
@@ -2989,7 +3007,7 @@ function startMediaWatchdog() {
                 return;
             }
         }
-    }, 2000);
+    }, MEDIA_WATCHDOG_TICK_MS);
 }
 
 function stopMediaWatchdog() {
@@ -2998,7 +3016,8 @@ function stopMediaWatchdog() {
 }
 
 // mediaCounters sums RTP bytes per watched direction; null means the check
-// does not apply right now (nobody to hear, mic muted, camera off).
+// does not apply right now (nobody to hear, mic muted, camera off, or the
+// system muted our mic or camera track).
 async function mediaCounters(pc) {
     const transceivers = pc.getTransceivers();
     const active = (t, kind, dir) => t.currentDirection && t.currentDirection.includes(dir) &&
@@ -3009,9 +3028,10 @@ async function mediaCounters(pc) {
     const callUsers = channelUsersData[activeCallChannelID || currentChannelID] || [];
     const unmutedRemote = callUsers.some(u => !u.Muted && u.Username !== selfName);
     const hearing = unmutedRemote && transceivers.some(t => active(t, 'audio', 'recv'));
-    const speaking = !isMuted && !pushToTalk && transceivers.some(t =>
-        active(t, 'audio', 'send') && t.sender.track.readyState === 'live');
-    const filming = isCameraOn && cameraSender?.track?.readyState === 'live';
+    const micMuted = localStream?.getAudioTracks().some(t => t.muted);
+    const speaking = !isMuted && !pushToTalk && !micMuted && transceivers.some(t =>
+        active(t, 'audio', 'send') && t.sender.track.readyState === 'live' && !t.sender.track.muted);
+    const filming = isCameraOn && cameraSender?.track?.readyState === 'live' && !cameraSender.track.muted;
 
     // A missing stat counts as "does not apply", never as a stall.
     const sum = (stats, type, kind, field) => {
