@@ -234,7 +234,7 @@ function connectWS() {
             // The server drops our SFU peer whenever the WS goes away, so a
             // PeerConnection that still looks alive here is dead on the other
             // end. Always rebuild it, otherwise nobody hears us until reload.
-            rebuildWebRTC(true);
+            rebuildWebRTC(true, 'WebSocket reopened');
         } else if (window.VOCALA_GUEST_CHANNEL) {
             // Guest auto-join their assigned channel
             try {
@@ -493,6 +493,13 @@ function sendWS(msg) {
     if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify(msg));
     }
+}
+
+// clientLog reports why the call was rebuilt or restarted to the server log:
+// on a phone the browser console is out of reach.
+function clientLog(reason) {
+    console.warn('[vocala-diag] ' + reason);
+    sendWS({ type: 'client_log', payload: { reason } });
 }
 
 // ─── Channel Users UI ─────────────────────────────────────────
@@ -1469,8 +1476,7 @@ async function startWebRTC() {
             updateRTCStatus();
             // ICE restart could not save the connection: start a new one.
             if (peerConnection?.connectionState === 'failed' && ws?.readyState === WebSocket.OPEN) {
-                console.warn('[vocala-diag] PeerConnection failed — rebuilding');
-                rebuildWebRTC(false);
+                rebuildWebRTC(false, 'PeerConnection failed');
             }
         };
 
@@ -1478,7 +1484,7 @@ async function startWebRTC() {
             updateRTCStatus();
             const st = peerConnection.iceConnectionState;
             if (st === 'failed') {
-                console.warn('[vocala-diag] ICE failed — triggering client-side restart');
+                clientLog('ICE failed, restarting ICE');
                 diagPeerStats();
                 try { peerConnection.restartIce(); } catch (_) {}
             } else if (st === 'disconnected') {
@@ -1622,7 +1628,7 @@ async function negotiate() {
         await new Promise(r => setTimeout(r, delay));
         delay *= 2;
     }
-    console.warn('Negotiation gave up, signaling state: ' + pc.signalingState);
+    clientLog('negotiation gave up, signaling state: ' + pc.signalingState);
 }
 
 async function handleWebRTCAnswer(payload) {
@@ -2925,9 +2931,10 @@ function captureAndSendPreview() {
 // the current channel. rejoin re-announces the channel after a WS reconnect.
 // A rejoin requested mid-rebuild runs once the rebuild finishes: the server
 // dropped our peer with the old WS, so skipping it leaves the call dead.
+// reason goes to the server log.
 let rebuildingWebRTC = false;
 let rebuildRejoinPending = false;
-function rebuildWebRTC(rejoin) {
+function rebuildWebRTC(rejoin, reason) {
     const chID = currentChannelID;
     if (!chID) return;
     if (rebuildingWebRTC) {
@@ -2935,6 +2942,7 @@ function rebuildWebRTC(rejoin) {
         return;
     }
     rebuildingWebRTC = true;
+    clientLog('rebuilding call: ' + reason);
     const wasCameraOn = isCameraOn;
     const wasScreenSharing = isScreenSharing;
     const callID = activeCallChannelID;
@@ -2952,7 +2960,7 @@ function rebuildWebRTC(rejoin) {
         rebuildingWebRTC = false;
         if (rebuildRejoinPending) {
             rebuildRejoinPending = false;
-            rebuildWebRTC(true);
+            rebuildWebRTC(true, 'rejoin requested during rebuild');
         }
     });
 }
@@ -3010,9 +3018,8 @@ function startMediaWatchdog() {
                 last[name] = { bytes, at: now };
             } else if (now - prev.at >= MEDIA_STALL_MS && now - mediaWatchdogLastRebuild >= MEDIA_REBUILD_GAP_MS) {
                 mediaWatchdogLastRebuild = now;
-                console.warn('[vocala-diag] media watchdog: ' + name + ' stalled for ' +
-                    Math.round((now - prev.at) / 1000) + 's — rebuilding PeerConnection');
-                rebuildWebRTC(false);
+                rebuildWebRTC(false, 'media watchdog: ' + name + ' stalled for ' +
+                    Math.round((now - prev.at) / 1000) + 's');
                 return;
             }
         }

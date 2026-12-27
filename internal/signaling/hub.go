@@ -76,6 +76,7 @@ type Client struct {
 	guestToken     string                      // the guest's session, ended when kicked out of a meeting
 	closeReason    atomic.Pointer[closeReason] // why the server closed Conn, logged when readPump exits
 	lastDropLog    atomic.Int64                // unix nanos of the last "dropped" log line
+	lastClientLog  atomic.Int64                // unix nanos of the last client_log line
 }
 
 type closeReason struct {
@@ -85,6 +86,13 @@ type closeReason struct {
 
 // dropLogInterval rate-limits the "messages dropped" warnings per client.
 const dropLogInterval = 10 * time.Second
+
+// clientLogInterval and clientLogMaxLen bound the client_log lines a client
+// can put into the server log.
+const (
+	clientLogInterval = time.Second
+	clientLogMaxLen   = 200
+)
 
 // closeWith records why the server drops this connection and closes it.
 // Only the first reason is kept: it is the cause, the rest are echoes.
@@ -913,6 +921,26 @@ func handleMessage(c *Client, msg Message) {
 		if chID > 0 {
 			broadcastChannelUpdate(chID)
 		}
+
+	case "client_log":
+		// Why a client rebuilt or restarted its call: a phone's console is
+		// out of reach, so the reason is logged here.
+		if c.UserID == 0 {
+			return
+		}
+		var p struct {
+			Reason string `json:"reason"`
+		}
+		json.Unmarshal(msg.Payload, &p)
+		now := time.Now().UnixNano()
+		last := c.lastClientLog.Load()
+		if now-last < int64(clientLogInterval) || !c.lastClientLog.CompareAndSwap(last, now) {
+			return
+		}
+		if r := []rune(p.Reason); len(r) > clientLogMaxLen {
+			p.Reason = string(r[:clientLogMaxLen])
+		}
+		logger.Info("client: user %d (%s): %q", c.UserID, c.Username, p.Reason)
 
 	case "webrtc_offer":
 		var p struct {
