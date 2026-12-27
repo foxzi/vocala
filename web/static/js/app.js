@@ -632,6 +632,7 @@ function toggleSidebar() {
         sidebar.classList.remove('-translate-x-full');
         overlay.classList.remove('hidden');
     }
+    document.body.classList.toggle('sidebar-open', !isOpen);
 }
 
 let inCallChatUnread = 0;
@@ -681,6 +682,7 @@ function closeSidebarOnMobile() {
         const overlay = document.getElementById('sidebar-overlay');
         if (sidebar) sidebar.classList.add('-translate-x-full');
         if (overlay) overlay.classList.add('hidden');
+        document.body.classList.remove('sidebar-open');
     }
 }
 

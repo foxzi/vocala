@@ -146,6 +146,10 @@
             }
             body.expanded-tile-mode #expanded-users-rail > * { width: 128px; }
         }
+        /* The open mobile sidebar (z-30) must cover the call toolbar and spotlight;
+           modals (z-50) still go above it. */
+        body.sidebar-open .channel-controls-bar { z-index: 10; }
+        body.sidebar-open .expanded-tile { z-index: 10 !important; }
         /* Phones: smaller call buttons so the bar fits the screen width. */
         @media (max-width: 639px) {
             .channel-controls-bar button.w-10 { width: 2.25rem; height: 2.25rem; }
