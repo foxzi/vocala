@@ -129,6 +129,23 @@
         body.expanded-tile-mode #expanded-users-rail.rail-hidden,
         #expanded-users-rail.rail-hidden { display: none !important; visibility: hidden !important; width: 0 !important; flex: 0 0 0 !important; min-width: 0 !important; padding: 0 !important; border: 0 !important; }
         .expanded-tile > .absolute.top-1.right-1 { display: none !important; }
+        /* Phones: participants rail goes under the spotlight as a horizontal strip. */
+        @media (max-width: 767px) {
+            body.expanded-tile-mode #voice-area { flex-direction: column !important; }
+            body.expanded-tile-mode #camera-grid { height: auto !important; min-height: 0 !important; }
+            body.expanded-tile-mode #expanded-users-rail {
+                flex: 0 0 auto;
+                min-width: 0;
+                width: 100%;
+                height: auto;
+                border-left: 0;
+                border-top: 1px solid var(--vc-border);
+                flex-direction: row;
+                overflow-x: auto;
+                overflow-y: hidden;
+            }
+            body.expanded-tile-mode #expanded-users-rail > * { width: 128px; }
+        }
 
         /* ── Theme definitions ── */
         :root, [data-theme="default"] {
