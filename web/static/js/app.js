@@ -1454,30 +1454,7 @@ async function startWebRTC() {
         };
 
         // Renegotiation needed (e.g. after addTrack/removeTrack)
-        let negoTimeout = null;
-        peerConnection.onnegotiationneeded = async () => {
-            // Debounce to coalesce multiple track additions
-            if (negoTimeout) clearTimeout(negoTimeout);
-            negoTimeout = setTimeout(async () => {
-                try {
-                    if (!peerConnection) return;
-                    // Bounded backoff wait for stable; server may be mid-offer.
-                    let delay = 200;
-                    for (let attempt = 0; attempt < 4; attempt++) {
-                        if (peerConnection.signalingState === 'stable') break;
-                        await new Promise(r => setTimeout(r, delay));
-                        delay *= 2;
-                    }
-                    if (!peerConnection || peerConnection.signalingState !== 'stable') return;
-                    const offer = await peerConnection.createOffer();
-                    if (peerConnection.signalingState !== 'stable') return;
-                    await peerConnection.setLocalDescription(offer);
-                    sendWS({ type: 'webrtc_offer', payload: { sdp: offer.sdp } });
-                } catch (err) {
-                    console.error('Negotiation failed:', err);
-                }
-            }, 500);
-        };
+        peerConnection.onnegotiationneeded = () => scheduleNegotiation();
 
         // Connection state
         peerConnection.onconnectionstatechange = () => {
@@ -1606,6 +1583,39 @@ function flushPendingIce() {
     }
 }
 
+// scheduleNegotiation sends a client offer once signaling is stable. The
+// debounce coalesces multiple track additions.
+let negoTimeout = null;
+function scheduleNegotiation() {
+    if (negoTimeout) clearTimeout(negoTimeout);
+    negoTimeout = setTimeout(() => { negoTimeout = null; negotiate(); }, 500);
+}
+
+// negotiate retries with backoff (~25 s total) until signaling is stable: the
+// server may be mid-offer, and it re-sends an unanswered offer every 5 s.
+async function negotiate() {
+    const pc = peerConnection;
+    let delay = 200;
+    for (let attempt = 0; attempt < 8; attempt++) {
+        if (!pc || pc !== peerConnection || pc.signalingState === 'closed') return;
+        if (pc.signalingState === 'stable') {
+            try {
+                const offer = await pc.createOffer();
+                if (pc.signalingState === 'stable') {
+                    await pc.setLocalDescription(offer);
+                    sendWS({ type: 'webrtc_offer', payload: { sdp: offer.sdp } });
+                    return;
+                }
+            } catch (err) {
+                console.error('Negotiation failed:', err);
+            }
+        }
+        await new Promise(r => setTimeout(r, delay));
+        delay *= 2;
+    }
+    console.warn('Negotiation gave up, signaling state: ' + pc.signalingState);
+}
+
 async function handleWebRTCAnswer(payload) {
     if (!peerConnection) return;
     try {
@@ -1627,9 +1637,10 @@ async function handleWebRTCOffer(payload) {
         // own offer in flight (have-local-offer), rollback and accept the
         // server's offer. The server is "impolite" and drops client offers
         // on glare, so rolling back here is what breaks the deadlock.
-        // onnegotiationneeded will fire again after we're stable and resend
-        // anything we lost.
-        if (peerConnection.signalingState !== 'stable') {
+        // The rolled back offer is re-sent below once we are stable again;
+        // onnegotiationneeded does not reliably fire for it.
+        const rolledBack = peerConnection.signalingState !== 'stable';
+        if (rolledBack) {
             console.warn('WebRTC offer collision, rolling back local offer');
             await peerConnection.setLocalDescription({ type: 'rollback' });
         }
@@ -1646,6 +1657,7 @@ async function handleWebRTCOffer(payload) {
             type: 'webrtc_answer',
             payload: { sdp: answer.sdp },
         });
+        if (rolledBack) scheduleNegotiation();
     } catch (err) {
         console.error('Failed to handle WebRTC offer:', err);
     }
