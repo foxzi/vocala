@@ -895,6 +895,7 @@ function joinChannel(channelID, channelName, opts) {
     try { sessionStorage.setItem('vocala-in-call', String(channelID)); } catch (_) {}
     activeCallChannelID = channelID;
     activeCallChannelName = channelName;
+    requestWakeLock();
 
     // Start WebRTC (TCP candidates available for mobile)
     const isRestore = !!opts?.restore;
@@ -2942,6 +2943,7 @@ function rebuildWebRTC(rejoin) {
     currentChannelID = chID;
     activeCallChannelID = callID;
     activeCallChannelName = callName;
+    requestWakeLock();
     if (rejoin) sendWS({ type: 'join_channel', payload: { channel_id: chID } });
     startWebRTC().then(() => {
         if (wasCameraOn) startCamera();
@@ -3058,6 +3060,7 @@ async function mediaCounters(pc) {
 
 function cleanupWebRTC() {
     stopMediaWatchdog();
+    releaseWakeLock();
     stopWSMedia();
     resetRecordingState();
     activeCallChannelID = null;
@@ -3506,12 +3509,38 @@ function reconnectIfNeeded() {
     }
 }
 
+// Screen Wake Lock keeps a phone from locking the screen, and with it
+// suspending the page, during a call. The browser drops the lock when the
+// page is hidden, so it is taken again on return.
+let wakeLock = null; // a WakeLockSentinel, or the promise of one
+
+function requestWakeLock() {
+    if (!navigator.wakeLock || !activeCallChannelID || wakeLock || document.hidden) return;
+    const req = navigator.wakeLock.request('screen');
+    wakeLock = req;
+    req.then(lock => {
+        if (wakeLock !== req) { lock.release().catch(() => {}); return; } // left the call meanwhile
+        wakeLock = lock;
+        lock.addEventListener('release', () => { if (wakeLock === lock) wakeLock = null; });
+    }).catch(err => {
+        if (wakeLock === req) wakeLock = null;
+        console.warn('wake lock failed:', err);
+    });
+}
+
+function releaseWakeLock() {
+    const lock = wakeLock;
+    wakeLock = null;
+    if (lock && lock.release) lock.release().catch(() => {});
+}
+
 let cameraWasOnBeforeHidden = false;
 document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
         cameraWasOnBeforeHidden = !!isCameraOn;
     } else {
         reconnectIfNeeded();
+        requestWakeLock();
         if (cameraWasOnBeforeHidden && !isCameraOn) {
             cameraWasOnBeforeHidden = false;
             setTimeout(() => {
