@@ -178,6 +178,8 @@ let gainNode = null;
 let micSource = null; // localStream -> gainNode
 let vadSource = null; // localStream -> analyser
 let processedStream = null; // audio stream routed through GainNode for VAD control
+let audioDest = null; // destination node behind processedStream (WebRTC path)
+let screenAudioSource = null; // shared tab/system audio mixed into processedStream
 let vadInterval = null;
 let isSpeaking = false;
 let vadThreshold = parseInt(localStorage.getItem('vocala-vad-threshold')) || 15;
@@ -1420,6 +1422,7 @@ async function startWebRTC() {
         const dest = audioContext.createMediaStreamDestination();
         micSource.connect(gainNode);
         gainNode.connect(dest);
+        audioDest = dest;
         processedStream = dest.stream;
 
         // Setup VAD (reads from raw localStream for level detection)
@@ -1757,8 +1760,17 @@ async function startScreenShare() {
     try {
         screenStream = await navigator.mediaDevices.getDisplayMedia({
             video: { cursor: 'always' },
-            audio: false,
+            // Tab or system audio if the user ticks it in the picker. It is
+            // mixed into the outgoing voice track, after the mute gain, so the
+            // SFU needs no second audio track and muting the mic keeps it.
+            audio: true,
+            systemAudio: 'include',
         });
+        const screenAudioTrack = screenStream.getAudioTracks()[0];
+        if (screenAudioTrack && audioContext && audioDest) {
+            screenAudioSource = audioContext.createMediaStreamSource(new MediaStream([screenAudioTrack]));
+            screenAudioSource.connect(audioDest);
+        }
         localStorage.setItem('vocala-screen', 'true');
         hideResumeScreenBanner();
 
@@ -1810,6 +1822,7 @@ async function stopScreenShare() {
         await screenSender.replaceTrack(null).catch(e => console.warn('screen replaceTrack(null) failed:', e));
     }
     sendWS({ type: 'screen_off' });
+    if (screenAudioSource) { screenAudioSource.disconnect(); screenAudioSource = null; }
     if (screenStream) {
         screenStream.getTracks().forEach(t => t.stop());
         screenStream = null;
@@ -3136,6 +3149,8 @@ function cleanupWebRTC() {
         localStream = null;
     }
     gainNode = null;
+    audioDest = null;
+    screenAudioSource = null;
     micSource = null;
     vadSource = null;
     isSpeaking = false;
