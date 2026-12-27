@@ -3025,18 +3025,20 @@ function stopMediaWatchdog() {
 }
 
 // mediaCounters sums RTP bytes per watched direction; null means the check
-// does not apply right now (nobody to hear, mic muted, camera off, or the
+// does not apply right now (nobody speaking, mic muted, camera off, or the
 // system muted our mic or camera track).
 async function mediaCounters(pc) {
     const transceivers = pc.getTransceivers();
     const active = (t, kind, dir) => t.currentDirection && t.currentDirection.includes(dir) &&
         (dir === 'recv' ? t.receiver.track : t.sender.track)?.kind === kind;
-    // Inbound audio is expected while someone else is unmuted and the SFU
-    // forwards us at least one audio track.
+    // Inbound audio is expected only while someone else is speaking and the
+    // SFU forwards us at least one audio track. Being unmuted is not enough:
+    // a locked or backgrounded phone stops sending while it still shows as
+    // unmuted, and rebuilding our call cannot bring its audio back.
     const selfName = document.getElementById('self-avatar')?.dataset?.username || window.VOCALA_GUEST_NAME;
     const callUsers = channelUsersData[activeCallChannelID || currentChannelID] || [];
-    const unmutedRemote = callUsers.some(u => !u.Muted && u.Username !== selfName);
-    const hearing = unmutedRemote && transceivers.some(t => active(t, 'audio', 'recv'));
+    const speakingRemote = callUsers.some(u => u.Speaking && u.Username !== selfName);
+    const hearing = speakingRemote && transceivers.some(t => active(t, 'audio', 'recv'));
     const micMuted = localStream?.getAudioTracks().some(t => t.muted);
     const speaking = !isMuted && !pushToTalk && !micMuted && transceivers.some(t =>
         active(t, 'audio', 'send') && t.sender.track.readyState === 'live' && !t.sender.track.muted);
