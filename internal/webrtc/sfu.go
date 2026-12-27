@@ -425,7 +425,7 @@ func (s *SFU) HandleOffer(userID int64, username string, offerSDP string) error 
 			if peer.iceFailoverTimer == nil {
 				peer.iceFailoverTimer = time.AfterFunc(30*time.Second, func() {
 					logger.Warn("webrtc: peer %d ICE failover timeout — removing", userID)
-					s.RemovePeer(userID)
+					s.removePeer(userID, peer)
 				})
 			}
 			peer.mu.Unlock()
@@ -488,7 +488,7 @@ func (s *SFU) HandleOffer(userID int64, username string, offerSDP string) error 
 			addExistingOnce.Do(func() { go s.addExistingTracksForPeer(peer, userID) })
 		}
 		if state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed {
-			s.RemovePeer(userID)
+			s.removePeer(userID, peer)
 		}
 	})
 
@@ -634,9 +634,16 @@ func (s *SFU) HandleICECandidate(userID int64, candidateJSON json.RawMessage) er
 }
 
 func (s *SFU) RemovePeer(userID int64) {
+	s.removePeer(userID, nil)
+}
+
+// removePeer removes the user's peer. A non-nil only limits it to that exact
+// peer: callbacks of a replaced PeerConnection fire after the user reconnected
+// and must not remove the new one.
+func (s *SFU) removePeer(userID int64, only *Peer) {
 	s.mu.Lock()
 	peer, ok := s.peers[userID]
-	if !ok {
+	if !ok || only != nil && peer != only {
 		s.mu.Unlock()
 		return
 	}
@@ -743,17 +750,23 @@ func (s *SFU) handleScreenTrack(peer *Peer, userID int64, username string, track
 	s.sendPLI(peer, track)
 	s.forwardRTP(track, userID, "screen", 4096, nil)
 
-	// Track ended — cleanup
+	// Track ended — cleanup, unless a newer track or peer of this user
+	// already forwards under the same userID.
 	logger.Info("webrtc: screen track ended for user %d", userID)
 	s.mu.Lock()
-	peer.screenTrack = nil
-	for _, op := range s.peers {
-		op.mu.Lock()
-		delete(op.screenOutputTracks, userID)
-		op.mu.Unlock()
+	current := s.peers[userID] == peer && peer.screenTrack == track
+	if current {
+		peer.screenTrack = nil
+		for _, op := range s.peers {
+			op.mu.Lock()
+			delete(op.screenOutputTracks, userID)
+			op.mu.Unlock()
+		}
 	}
 	s.mu.Unlock()
-	s.renegotiateAllExcept(userID)
+	if current {
+		s.renegotiateAllExcept(userID)
+	}
 }
 
 func (s *SFU) handleCameraTrack(peer *Peer, userID int64, username string, track *webrtc.TrackRemote) {
@@ -778,17 +791,23 @@ func (s *SFU) handleCameraTrack(peer *Peer, userID int64, username string, track
 	s.sendPLI(peer, track)
 	s.forwardRTP(track, userID, "camera", 4096, nil)
 
-	// Track ended — cleanup
+	// Track ended — cleanup, unless a newer track or peer of this user
+	// already forwards under the same userID.
 	logger.Info("webrtc: camera track ended for user %d", userID)
 	s.mu.Lock()
-	peer.cameraTrack = nil
-	for _, op := range s.peers {
-		op.mu.Lock()
-		delete(op.cameraOutputTracks, userID)
-		op.mu.Unlock()
+	current := s.peers[userID] == peer && peer.cameraTrack == track
+	if current {
+		peer.cameraTrack = nil
+		for _, op := range s.peers {
+			op.mu.Lock()
+			delete(op.cameraOutputTracks, userID)
+			op.mu.Unlock()
+		}
 	}
 	s.mu.Unlock()
-	s.renegotiateAllExcept(userID)
+	if current {
+		s.renegotiateAllExcept(userID)
+	}
 }
 
 // --- Helpers ---
