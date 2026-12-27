@@ -3534,17 +3534,25 @@ function releaseWakeLock() {
     if (lock && lock.release) lock.release().catch(() => {});
 }
 
+// A hidden page stops sending camera frames and the others would watch a
+// frozen one, so the camera is turned off (camera_off hides the tile) and
+// back on when the page is visible again, if we are still in the call.
 let cameraWasOnBeforeHidden = false;
 document.addEventListener('visibilitychange', () => {
     if (document.hidden) {
-        cameraWasOnBeforeHidden = !!isCameraOn;
+        if (isCameraOn && cameraStream) {
+            cameraWasOnBeforeHidden = true;
+            stopCamera();
+        }
     } else {
         reconnectIfNeeded();
         requestWakeLock();
         if (cameraWasOnBeforeHidden && !isCameraOn) {
             cameraWasOnBeforeHidden = false;
             setTimeout(() => {
-                if (peerConnection && !isCameraOn) {
+                if (document.hidden) {
+                    cameraWasOnBeforeHidden = true;
+                } else if (peerConnection && !isCameraOn) {
                     startCamera().catch(err => console.warn('camera resume failed:', err));
                 }
             }, 600);
