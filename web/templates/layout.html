@@ -146,6 +146,10 @@
             }
             body.expanded-tile-mode #expanded-users-rail > * { width: 128px; }
         }
+        /* Phones: smaller call buttons so the bar fits the screen width. */
+        @media (max-width: 639px) {
+            .channel-controls-bar button.w-10 { width: 2.25rem; height: 2.25rem; }
+        }
 
         /* ── Theme definitions ── */
         :root, [data-theme="default"] {
