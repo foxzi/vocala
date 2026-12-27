@@ -623,7 +623,7 @@ func (c *Client) readPump() {
 // reconnectGrace is how long a user whose connection dropped keeps their
 // place in a call. Phone browsers lose the WebSocket when minimized or
 // locked; coming back within it hides the drop from everyone else.
-const reconnectGrace = 30 * time.Second
+const reconnectGrace = 2 * time.Minute
 
 var (
 	droppedMu sync.Mutex
@@ -647,6 +647,7 @@ func holdAfterDrop(c *Client, chID int64) {
 	droppedMu.Lock()
 	dropped[c.UserID] = c
 	droppedMu.Unlock()
+	logger.Info("signaling: holding %s in channel %d for reconnect", c.Username, chID)
 	time.AfterFunc(reconnectGrace, func() { leaveAfterDrop(c) })
 }
 
@@ -661,6 +662,7 @@ func leaveAfterDrop(c *Client) {
 	delete(dropped, c.UserID)
 	chID := channel.Leave(c.UserID)
 	droppedMu.Unlock()
+	logger.Info("signaling: %s reconnect grace expired, leaving", c.Username)
 	if chID > 0 {
 		channelUsersChanged(chID)
 		broadcastPresence()
@@ -670,8 +672,12 @@ func leaveAfterDrop(c *Client) {
 // resumeAfterDrop hands a dropped user's call over to their new connection.
 func resumeAfterDrop(userID int64) {
 	droppedMu.Lock()
+	c := dropped[userID]
 	delete(dropped, userID)
 	droppedMu.Unlock()
+	if c != nil {
+		logger.Info("signaling: %s resumed call after drop", c.Username)
+	}
 }
 
 // handleBinaryMedia relays binary audio/video frames to other clients in the same channel.
