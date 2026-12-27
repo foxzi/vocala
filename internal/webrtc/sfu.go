@@ -43,7 +43,13 @@ type Peer struct {
 	negoDirty          bool        // re-trigger requested while renegotiate goroutine running
 	iceRestartTimer    *time.Timer // pending ICE restart on disconnect
 	iceFailoverTimer   *time.Timer // hard timeout to remove peer if ICE never recovers
+	offerSeq           int         // bumped on every server offer, guarded by mu
 }
+
+// offerAnswerTimeout is how long a server offer may stay unanswered before it
+// is re-sent. pion cannot roll back a local offer, so only the client's answer
+// leaves have-local-offer; a lost offer would block renegotiation for good.
+const offerAnswerTimeout = 5 * time.Second
 
 // SFU manages all peer connections for a channel.
 type SFU struct {
@@ -290,6 +296,10 @@ func (s *SFU) HandleOffer(userID int64, username string, offerSDP string) error 
 	s.mu.RUnlock()
 
 	if exists {
+		// Serialize with doRenegotiate: an offer applied between its stable
+		// check and SetLocalDescription would make it fail and lose the update.
+		existingPeer.negoMu.Lock()
+		defer existingPeer.negoMu.Unlock()
 		// Glare handling: if server already has its own offer in flight
 		// (have-local-offer), we cannot accept the client offer — pion v4
 		// does not expose rollback via its public API. Drop the client
@@ -1052,11 +1062,36 @@ func (s *SFU) doRenegotiate(peer *Peer) {
 	}
 
 	logger.Debug("webrtc: sending renegotiation offer to user %d:\n%s", peer.UserID, offer.SDP)
+	s.sendOffer(peer, offer.SDP)
+}
+
+// sendOffer sends a server offer and re-sends it every offerAnswerTimeout
+// while it stays unanswered. Call with negoMu held.
+func (s *SFU) sendOffer(peer *Peer, sdp string) {
+	peer.mu.Lock()
+	peer.offerSeq++
+	seq := peer.offerSeq
+	peer.mu.Unlock()
+
 	data, _ := json.Marshal(map[string]any{
 		"type":    "webrtc_offer",
-		"payload": map[string]any{"sdp": offer.SDP},
+		"payload": map[string]any{"sdp": sdp},
 	})
 	s.SendMessage(peer.UserID, data)
+
+	time.AfterFunc(offerAnswerTimeout, func() {
+		peer.negoMu.Lock()
+		defer peer.negoMu.Unlock()
+		peer.mu.Lock()
+		newer := peer.offerSeq != seq
+		peer.mu.Unlock()
+		if newer || peer.PC.ConnectionState() == webrtc.PeerConnectionStateClosed ||
+			peer.PC.SignalingState() != webrtc.SignalingStateHaveLocalOffer {
+			return
+		}
+		logger.Warn("webrtc: offer to user %d unanswered for %s — re-sending", peer.UserID, offerAnswerTimeout)
+		s.sendOffer(peer, sdp)
+	})
 }
 
 // iceRestart sends a new offer with ICERestart:true to recover from a
@@ -1085,11 +1120,7 @@ func (s *SFU) iceRestart(peer *Peer) {
 	}
 
 	logger.Info("webrtc: ICE restart triggered for user %d", peer.UserID)
-	data, _ := json.Marshal(map[string]any{
-		"type":    "webrtc_offer",
-		"payload": map[string]any{"sdp": offer.SDP},
-	})
-	s.SendMessage(peer.UserID, data)
+	s.sendOffer(peer, offer.SDP)
 }
 
 func (s *SFU) HandleAnswer(userID int64, answerSDP string) error {
