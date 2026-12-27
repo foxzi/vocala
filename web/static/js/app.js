@@ -1978,7 +1978,10 @@ function attachRemoteVideoTrack(stream, track) {
         clearTimeout(muteTimer);
         muteTimer = setTimeout(() => {
             muteTimer = null;
-            if (remoteVideoTracks[stream.id]?.track === track) hideRemoteVideoTile(stream.id);
+            // The SFU reuses the receiver of a user who left and rejoined, so
+            // the same track can unmute again under new handlers while this
+            // old timer is still pending: only hide a track still muted.
+            if (track.muted && remoteVideoTracks[stream.id]?.track === track) hideRemoteVideoTile(stream.id);
         }, 5000);
     };
     track.onunmute = () => {
