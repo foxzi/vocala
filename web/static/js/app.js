@@ -13,6 +13,7 @@ let reconnectAttempts = 0;
 let wsLastOpenAt = 0;
 let wsRapidBounceCount = 0;
 let wsBouncedOut = false;
+let wsReconnectTimer = null;
 const WS_CLOSE_SESSION_REPLACED = 4001;
 
 // XSS-safe HTML escaping
@@ -209,13 +210,18 @@ const SCREEN_BITRATE_TIERS_BPS = [2_500_000, 1_500_000, 800_000, 400_000];
 // ─── WebSocket ────────────────────────────────────────────────
 
 function connectWS() {
+    clearTimeout(wsReconnectTimer);
+    wsReconnectTimer = null;
+    // A second socket would displace the first one (4001) and end our call.
+    if (ws && (ws.readyState === WebSocket.CONNECTING || ws.readyState === WebSocket.OPEN)) return;
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     let wsParams = '';
     if (window.VOCALA_GUEST_CHANNEL) {
         wsParams = '?guest=1';
         if (window.VOCALA_GUEST_TOKEN) wsParams += '&token=' + encodeURIComponent(window.VOCALA_GUEST_TOKEN);
     }
-    ws = new WebSocket(`${proto}//${location.host}/ws${wsParams}`);
+    const sock = new WebSocket(`${proto}//${location.host}/ws${wsParams}`);
+    ws = sock;
 
     ws.onopen = () => {
         reconnectAttempts = 0;
@@ -246,6 +252,7 @@ function connectWS() {
 
     ws.onclose = (e) => {
         console.warn('WS closed: code=' + e.code + ' reason=' + (e.reason || '(none)') + ' wasClean=' + e.wasClean);
+        if (sock !== ws) return; // a socket we already replaced
         if (e.code === WS_CLOSE_SESSION_REPLACED) {
             wsBouncedOut = true;
             reconnectAttempts = 0;
@@ -270,14 +277,14 @@ function connectWS() {
         if (dbg) dbg.textContent = 'WS closed: code=' + e.code + ' reason=' + e.reason;
         const delay = reconnectAttempts === 0 ? 0 : Math.min(1000 * Math.pow(2, reconnectAttempts - 1), 30000);
         reconnectAttempts++;
-        setTimeout(connectWS, delay);
+        wsReconnectTimer = setTimeout(connectWS, delay);
     };
 
     ws.onerror = (e) => {
         console.error('WS error', e);
         const dbg = document.getElementById('guest-debug');
         if (dbg) dbg.textContent = 'WS error';
-        ws.close();
+        sock.close();
     };
 
     ws.binaryType = 'arraybuffer';
@@ -3491,6 +3498,8 @@ if (!window.VOCALA_GUEST_CHANNEL) {
 document.addEventListener('click', requestNotificationPermission, { once: true, capture: true });
 
 function reconnectIfNeeded() {
+    // A tab displaced by another window waits for "Reconnect here".
+    if (wsBouncedOut) return;
     if (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING) {
         reconnectAttempts = 0;
         connectWS();
